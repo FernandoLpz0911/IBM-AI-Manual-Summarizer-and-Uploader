@@ -1,234 +1,196 @@
+import hashlib
 import json
 import logging
-import re
-from pypdf import PdfReader
-from pypdf.errors import PyPdfError
+import os
+from functools import wraps
+from pathlib import Path
+
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-from firebase_admin import firestore
+from django.views.decorators.http import require_GET, require_POST
 
-from config.firebase_config import db as DB_CLIENT
+from . import documents
 from .auth import firebase_auth_required
-from .search import best_pages, find_quote
+from .pdf import UnreadablePdf, read_pages
+from .search import count_words, find_quote, rank_pages
 from .watsonx import UNAVAILABLE, WatsonxError, ask_watsonx
 
 logger = logging.getLogger(__name__)
 
 MAX_FILE_MB = 20
-MAX_PAGES = 500
 MAX_QUESTION = 1000
+QUESTIONS_A_DAY = 50
 NOT_IN_MANUAL = 'I could not find that in this manual.'
 
-def clean_text(text):
-    """Tidy the spacing in text pulled out of a PDF."""
-    if not text: return ""
-    
-    # Join spaced-out letters: "N o t i c e" becomes "Notice". Three or more in a row, so that
-    # "option B a day" stays as it is, and before the double spaces between words are gone.
-    text = re.sub(r'\b[a-zA-Z](?: [a-zA-Z]\b){2,}', lambda found: found[0].replace(' ', ''), text)
-    
-    return re.sub(r'\s+', ' ', text).strip()
+# The sample manual needs no account, so everyone shares one limit for it.
+SAMPLE = json.loads((Path(__file__).parent / 'sample_manual.json').read_text())
+SAMPLE_COUNTS = [count_words(text) for text in SAMPLE['pages']]
+SAMPLE_QUESTIONS_A_DAY = int(os.getenv('SAMPLE_QUESTIONS_A_DAY', '50'))
 
-def owns_document(doc_id, user_id):
-    snapshot = DB_CLIENT.collection('documents').document(doc_id).get()
-    return snapshot.exists and snapshot.to_dict().get('user_id') == user_id
+
+def problem(message, status=400):
+    return JsonResponse({'error': message}, status=status)
+
+
+def says_sorry(message):
+    """Log an unexpected error and answer with a plain message instead of its details."""
+    def decorate(view):
+        @wraps(view)
+        def wrapped(request, *args, **kwargs):
+            try:
+                return view(request, *args, **kwargs)
+            except Exception:
+                logger.exception('%s failed', view.__name__)
+                return problem(message, 500)
+        return wrapped
+    return decorate
+
+
+def with_document(view):
+    """Read the JSON body and check that the document belongs to the user."""
+    @wraps(view)
+    def wrapped(request):
+        body = read_json(request)
+        doc_id = body.get('doc_id')
+        if not isinstance(doc_id, str) or not doc_id or '/' in doc_id:
+            return problem('Missing doc_id')
+        if documents.find(doc_id, request.user_id) is None:
+            return problem('Document not found', 404)
+        return view(request, body, doc_id)
+    return wrapped
+
+
+def read_json(request):
+    try:
+        body = json.loads(request.body)
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def answer(question, pages):
+    """Answer from these pages, or say that the manual does not."""
+    not_found = {
+        'answer': NOT_IN_MANUAL,
+        'reference_index': None,
+        'quote': None,
+        'closest_pages': [page['page_number'] for page in pages],
+    }
+    if not pages:
+        return not_found
+
+    context = ''.join(f"[{page['page_number']}] {page['text']}\n\n" for page in pages)
+    text, quote = ask_watsonx(context, question)
+    # The model can make things up, so an answer only counts if the sentence it quotes is really
+    # on one of the pages.
+    page_number, quote = find_quote(quote, pages)
+    if not text or page_number is None:
+        return not_found
+    return {'answer': str(text), 'reference_index': page_number, 'quote': quote, 'closest_pages': []}
+
+
+def reply_to(question, who, limit, limit_message, find_pages):
+    """Check the question and the daily limit, then answer. Returns the answer or an error."""
+    if not isinstance(question, str) or not question.strip():
+        return None, problem('Please type a question')
+    if len(question) > MAX_QUESTION:
+        return None, problem('Please ask a shorter question')
+    if not documents.take_question(who, limit):
+        return None, problem(limit_message, 429)
+    try:
+        return answer(question, find_pages(question)), None
+    except Exception as error:
+        documents.give_back_question(who)
+        if isinstance(error, WatsonxError):
+            return None, problem(UNAVAILABLE, 503)
+        raise
 
 
 @csrf_exempt
+@require_POST
 @firebase_auth_required
+@says_sorry('Could not save this document')
 def upload_document(request):
-    """Store a PDF, one Firestore document per page."""
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-
+    file = request.FILES.get('file')
+    if file is None:
+        return problem('No file provided')
+    if file.size > MAX_FILE_MB * 1024 * 1024:
+        return problem(f'This file is larger than {MAX_FILE_MB} MB')
+    file_hash = hashlib.sha256(file.read()).hexdigest()
+    file.seek(0)
     try:
-        if 'file' not in request.FILES:
-            return JsonResponse({'error': 'No file provided'}, status=400)
-        
-        uploaded_file = request.FILES['file']
-        user_id = request.user_id
-        if uploaded_file.size > MAX_FILE_MB * 1024 * 1024:
-            return JsonResponse({'error': f'This file is larger than {MAX_FILE_MB} MB'}, status=400)
-
-        try:
-            reader = PdfReader(uploaded_file)
-            if len(reader.pages) > MAX_PAGES:
-                return JsonResponse({'error': f'This PDF has more than {MAX_PAGES} pages'}, status=400)
-            all_pages_text = [clean_text(page.extract_text()) for page in reader.pages]
-        except PyPdfError:
-            return JsonResponse({'error': 'This file is not a readable PDF, or it needs a password'}, status=400)
-        if not any(all_pages_text):
-            return JsonResponse({'error': 'This PDF has no text to read. It may be a scan.'}, status=400)
-        
-        doc_ref = DB_CLIENT.collection('documents').document()
-        batch = DB_CLIENT.batch()
-        
-        for i, cleaned_text in enumerate(all_pages_text):
-            page_ref = doc_ref.collection('pages').document(str(i))
-            
-            batch.set(page_ref, {
-                'page_number': i,
-                'text': cleaned_text
-            })
-            
-            # Firestore allows 500 writes per batch.
-            if (i + 1) % 450 == 0:
-                batch.commit()
-                batch = DB_CLIENT.batch()
-        
-        batch.commit()
-
-        doc_ref.set({
-            'user_id': user_id,
-            'title': uploaded_file.name,
-            'summary': next(filter(None, all_pages_text))[:300] + "...",
-            'page_count': len(all_pages_text),
-            'created_at': firestore.SERVER_TIMESTAMP
-        })
-        
-        return JsonResponse({
-            'message': 'Upload successful', 
-            'id': doc_ref.id, 
-            'title': uploaded_file.name,
-            'content': all_pages_text
-        })
-
-    except Exception:
-        logger.exception("Upload failed")
-        return JsonResponse({'error': 'Could not save this document'}, status=500)
+        doc_id = documents.save(request.user_id, file.name, read_pages(file), file_hash)
+    except UnreadablePdf as error:
+        return problem(str(error))
+    except documents.AlreadyUploaded as error:
+        return problem(f'You already have this file, as "{error}"', 409)
+    return JsonResponse({'id': doc_id, 'title': file.name})
 
 
-@firebase_auth_required 
+@require_GET
+@firebase_auth_required
+@says_sorry('Could not load your library')
 def get_user_library(request):
-    """List the user's documents without their text."""
-    user_id = request.user_id 
-
-    if DB_CLIENT is None:
-        return JsonResponse({'error': 'DB not connected'}, status=500)
-
-    docs_stream = DB_CLIENT.collection('documents').where('user_id', '==', user_id).stream() 
-
-    library_data = []
-    for doc in docs_stream:
-        doc_data = doc.to_dict()
-        library_data.append({
-            'id': doc.id,              
-            'title': doc_data.get('title', 'Untitled'), 
-            'summary': doc_data.get('summary', 'No Summary'),
-            'uploadDate': str(doc_data.get('created_at', '')), 
-            'page_count': doc_data.get('page_count', 0),
-            'content': []  # loaded when the document is opened
-        })
-
-    return JsonResponse({'documents': library_data})
+    return JsonResponse({'documents': documents.library(request.user_id)})
 
 
 @csrf_exempt
+@require_POST
 @firebase_auth_required
-def get_document_content(request):
-    """Return the text of one document, page by page."""
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-        
-    try:
-        data = json.loads(request.body)
-        doc_id = data.get('doc_id')
-        
-        if not doc_id:
-            return JsonResponse({'error': 'Missing doc_id'}, status=400)
-
-        if not owns_document(doc_id, request.user_id):
-            return JsonResponse({'error': 'Document not found'}, status=404)
-            
-        pages_ref = DB_CLIENT.collection('documents').document(doc_id).collection('pages')
-        pages_stream = pages_ref.order_by('page_number').stream()
-        
-        full_content = []
-        for page in pages_stream:
-            page_data = page.to_dict()
-            full_content.append(page_data.get('text', ''))
-            
-        return JsonResponse({'content': full_content})
-
-    except Exception:
-        logger.exception("Reading a document failed")
-        return JsonResponse({'error': 'Could not open this document'}, status=500)
+@says_sorry('Could not open this document')
+@with_document
+def get_document_content(request, body, doc_id):
+    return JsonResponse({'content': documents.pages(doc_id), 'questions': documents.questions(doc_id)})
 
 
 @csrf_exempt
+@require_POST
 @firebase_auth_required
-def chat_with_document(request):
-    """Answer a question from the three pages that fit it best, or say it is not in the manual."""
-    if request.method != 'POST': 
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
-
+@says_sorry('Could not answer this question')
+@with_document
+def chat_with_document(request, body, doc_id):
+    question = body.get('question')
+    result, error = reply_to(
+        question, request.user_id, QUESTIONS_A_DAY,
+        f'You have asked {QUESTIONS_A_DAY} questions today. Please come back tomorrow.',
+        lambda text: documents.closest_pages(doc_id, text),
+    )
+    if error:
+        return error
     try:
-        data = json.loads(request.body)
-        question = data.get('question', '')
-        doc_id = data.get('doc_id')
-
-        if not question or not doc_id:
-            return JsonResponse({'error': 'Missing question or doc_id'}, status=400)
-
-        if len(question) > MAX_QUESTION:
-            return JsonResponse({'error': 'Please ask a shorter question'}, status=400)
-
-        if not owns_document(doc_id, request.user_id):
-            return JsonResponse({'error': 'Document not found'}, status=404)
-
-        pages_ref = DB_CLIENT.collection('documents').document(doc_id).collection('pages')
-        pages_stream = pages_ref.stream()
-
-        pages = [page.to_dict() for page in pages_stream]
-        top_pages = best_pages(question, pages)
-        not_found = {
-            'answer': NOT_IN_MANUAL,
-            'reference_index': None,
-            'quote': None,
-            'closest_pages': [page['page_number'] for page in top_pages],
-        }
-        if not top_pages:
-            return JsonResponse(not_found)
-
-        rag_context = "".join(f"[{page['page_number']}] {page['text']}\n\n" for page in top_pages)
-        answer, quote = ask_watsonx(rag_context, question)
-
-        # The model can make things up, so an answer only counts if the sentence it
-        # quotes is really on one of the pages.
-        page_number, quote = find_quote(quote, top_pages)
-        if not answer or page_number is None:
-            return JsonResponse(not_found)
-        return JsonResponse({
-            'answer': str(answer),
-            'reference_index': page_number,
-            'quote': quote,
-            'closest_pages': [],
-        })
-
-    except WatsonxError:
-        return JsonResponse({'error': UNAVAILABLE}, status=503)
+        documents.save_question(doc_id, question, result)
     except Exception:
-        logger.exception("Chat failed")
-        return JsonResponse({'error': 'Could not answer this question'}, status=500)
+        logger.exception('Could not save a question')  # the visitor still gets the answer
+    return JsonResponse(result)
 
 
 @csrf_exempt
+@require_POST
 @firebase_auth_required
-def delete_document(request):
-    """Delete a document and all its pages."""
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
+@says_sorry('Could not delete this document')
+@with_document
+def delete_document(request, body, doc_id):
+    documents.delete(doc_id)
+    return JsonResponse({'message': 'Deleted'})
 
-    try:
-        doc_id = json.loads(request.body).get('doc_id')
-        if not doc_id:
-            return JsonResponse({'error': 'Missing doc_id'}, status=400)
-        if not owns_document(doc_id, request.user_id):
-            return JsonResponse({'error': 'Document not found'}, status=404)
 
-        DB_CLIENT.recursive_delete(DB_CLIENT.collection('documents').document(doc_id))
-        return JsonResponse({'message': 'Deleted'})
+@require_GET
+def get_sample(request):
+    return JsonResponse({
+        'title': SAMPLE['title'], 'content': SAMPLE['pages'], 'suggestions': SAMPLE['suggestions'],
+    })
 
-    except Exception:
-        logger.exception("Deleting a document failed")
-        return JsonResponse({'error': 'Could not delete this document'}, status=500)
+
+@csrf_exempt
+@require_POST
+@says_sorry('Could not answer this question')
+def chat_with_sample(request):
+    result, error = reply_to(
+        read_json(request).get('question'), 'sample', SAMPLE_QUESTIONS_A_DAY,
+        'The sample manual has had a lot of questions today. Sign up to ask about your own manual.',
+        lambda text: [
+            {'page_number': number, 'text': SAMPLE['pages'][number]}
+            for number in rank_pages(text, SAMPLE_COUNTS)
+        ],
+    )
+    return error or JsonResponse(result)

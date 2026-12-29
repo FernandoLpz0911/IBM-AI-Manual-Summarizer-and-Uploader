@@ -17,30 +17,33 @@ def words(text):
     return [w[:-1] if len(w) > 3 and w.endswith('s') and not w.endswith('ss') else w for w in found]
 
 
-def best_pages(question, pages, count=3):
-    """The pages that fit the question best, using BM25.
+# Shortened the same way as the text, where "does" turns into "doe".
+IGNORED = set(words(' '.join(COMMON_WORDS)))
 
-    Rare words count more than common ones, and long pages get no advantage. `pages` is a list of
-    dicts with 'page_number' and 'text'. Pages that share no word with the question are left out.
+
+def count_words(text):
+    """How often each word is on a page, without the common ones."""
+    return Counter(word for word in words(text) if word not in IGNORED)
+
+
+def rank_pages(question, counts, limit=3):
+    """The numbers of the pages that fit the question best, using BM25.
+
+    Rare words count more than common ones, and long pages get no advantage. `counts` has the word
+    counts of each page. Pages that share no word with the question are left out.
     """
-    wanted = {w for w in words(question) if w not in COMMON_WORDS}
-    counts = [Counter(words(page['text'])) for page in pages]
-    if not wanted or not counts:
-        return []
-    average_length = sum(c.total() for c in counts) / len(counts) or 1
-    weight = {}
+    wanted = count_words(question)
+    lengths = [sum(page.values()) for page in counts]
+    average = sum(lengths) / len(lengths) if any(lengths) else 1
+    scores = Counter()
     for word in wanted:
-        with_word = sum(word in c for c in counts)
-        weight[word] = math.log(1 + (len(counts) - with_word + 0.5) / (with_word + 0.5))
-
-    scored = []
-    for page, found in zip(pages, counts):
-        length = 0.25 + 0.75 * found.total() / average_length
-        score = sum(weight[w] * found[w] * 2.5 / (found[w] + 1.5 * length) for w in wanted)
-        if score > 0:
-            scored.append((score, page))
-    scored.sort(key=lambda s: (-s[0], s[1]['page_number']))
-    return [page for _, page in scored[:count]]
+        with_word = [number for number, page in enumerate(counts) if word in page]
+        weight = math.log(1 + (len(counts) - len(with_word) + 0.5) / (len(with_word) + 0.5))
+        for number in with_word:
+            times = counts[number][word]
+            length = 0.25 + 0.75 * lengths[number] / average
+            scores[number] += weight * times * 2.5 / (times + 1.5 * length)
+    return sorted(scores, key=lambda number: (-scores[number], number))[:limit]
 
 
 def find_quote(quote, pages):

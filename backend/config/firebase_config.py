@@ -1,24 +1,19 @@
-import os
+import logging
+from pathlib import Path
 
 import firebase_admin
 from firebase_admin import credentials, firestore
 
+logger = logging.getLogger(__name__)
+
 # Render mounts secret files here. Locally the key sits next to this file.
-render_secret_path = "/etc/secrets/serviceAccountKey.json"
-local_key_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'serviceAccountKey.json')
-key_path = render_secret_path if os.path.exists(render_secret_path) else local_key_path
+RENDER_KEY = Path('/etc/secrets/serviceAccountKey.json')
+LOCAL_KEY = Path(__file__).parent / 'serviceAccountKey.json'
 
 db = None
-
-try:
-    if not firebase_admin._apps:
-        if os.path.exists(key_path):
-            firebase_admin.initialize_app(credentials.Certificate(key_path))
-        else:
-            print(f"No serviceAccountKey.json at {key_path}, so sign-in and the database will not work.")
-
-    if firebase_admin._apps:
-        db = firestore.client()
-
-except Exception as e:
-    print(f"Could not start Firebase: {e}")
+key = RENDER_KEY if RENDER_KEY.exists() else LOCAL_KEY
+if key.exists():
+    firebase_admin.initialize_app(credentials.Certificate(str(key)))
+    db = firestore.client()
+else:
+    logger.warning('No serviceAccountKey.json at %s, so sign-in and the database will not work.', key)
