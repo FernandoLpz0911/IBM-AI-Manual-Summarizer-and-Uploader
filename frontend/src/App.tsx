@@ -159,9 +159,13 @@ export default function App() {
   setIsTyping(true);
 
   try {
+    const token = await auth.currentUser?.getIdToken();
     const response = await fetch(`${API_URL}/api/chat/`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
       body: JSON.stringify({
         question: userMsg.text,
         doc_id: activeDoc.id 

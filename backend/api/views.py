@@ -20,6 +20,11 @@ def clean_text(text):
     
     return text.strip()
 
+def owns_document(doc_id, user_id):
+    snapshot = DB_CLIENT.collection('documents').document(doc_id).get()
+    return snapshot.exists and snapshot.to_dict().get('user_id') == user_id
+
+
 @csrf_exempt
 @firebase_auth_required
 def upload_document(request):
@@ -117,6 +122,9 @@ def get_document_content(request):
         
         if not doc_id:
             return JsonResponse({'error': 'Missing doc_id'}, status=400)
+
+        if not owns_document(doc_id, request.user_id):
+            return JsonResponse({'error': 'Document not found'}, status=404)
             
         pages_ref = DB_CLIENT.collection('documents').document(doc_id).collection('pages')
         pages_stream = pages_ref.order_by('page_number').stream()
@@ -133,6 +141,7 @@ def get_document_content(request):
 
 
 @csrf_exempt
+@firebase_auth_required
 def chat_with_document(request):
     """Answer a question using the three pages that share the most words with it."""
     if request.method != 'POST': 
@@ -145,6 +154,9 @@ def chat_with_document(request):
 
         if not question or not doc_id:
             return JsonResponse({'error': 'Missing question or doc_id'}, status=400)
+
+        if not owns_document(doc_id, request.user_id):
+            return JsonResponse({'error': 'Document not found'}, status=404)
 
         pages_ref = DB_CLIENT.collection('documents').document(doc_id).collection('pages')
         pages_stream = pages_ref.stream()
