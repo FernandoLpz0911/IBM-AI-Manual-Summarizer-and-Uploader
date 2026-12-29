@@ -10,7 +10,7 @@ Live demo: https://ibm-ai-manual-summarizer-and-upload.vercel.app
 
 You sign in with an email and password through Firebase. When you upload a PDF, the Django backend pulls out the text with pypdf and saves it to Firestore one page at a time.
 
-When you ask a question, the backend counts how often your words show up on each page and sends the top three pages to the Granite 3 8B Instruct model. If nothing matches, it sends the first page.
+When you ask a question, the backend finds the three pages that fit it best and sends them to the Granite 3 8B Instruct model. It uses BM25, a standard search formula where rare words count more than common ones. If nothing matches, it sends the first page.
 
 The frontend is React and TypeScript, built with Vite and Tailwind. It runs on Vercel and the backend runs on Render.
 

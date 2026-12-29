@@ -9,6 +9,7 @@ from firebase_admin import firestore
 
 from config.firebase_config import db as DB_CLIENT
 from .auth import firebase_auth_required
+from .search import best_pages
 from .watsonx import ask_watsonx
 
 logger = logging.getLogger(__name__)
@@ -17,12 +18,11 @@ def clean_text(text):
     """Tidy the spacing in text pulled out of a PDF."""
     if not text: return ""
     
-    text = re.sub(r'\s+', ' ', text)
+    # Join spaced-out letters: "N o t i c e" becomes "Notice". Three or more in a row, so that
+    # "option B a day" stays as it is, and before the double spaces between words are gone.
+    text = re.sub(r'\b[a-zA-Z](?: [a-zA-Z]\b){2,}', lambda found: found[0].replace(' ', ''), text)
     
-    # Join spaced-out letters: "N o t i c e" becomes "Notice".
-    text = re.sub(r'(?<=\b[a-zA-Z]) (?=[a-zA-Z]\b)', '', text)
-    
-    return text.strip()
+    return re.sub(r'\s+', ' ', text).strip()
 
 def owns_document(doc_id, user_id):
     snapshot = DB_CLIENT.collection('documents').document(doc_id).get()
@@ -45,18 +45,16 @@ def upload_document(request):
 
         try:
             reader = PdfReader(uploaded_file)
+            all_pages_text = [clean_text(page.extract_text()) for page in reader.pages]
         except PyPdfError:
-            return JsonResponse({'error': 'This file is not a readable PDF'}, status=400)
+            return JsonResponse({'error': 'This file is not a readable PDF, or it needs a password'}, status=400)
+        if not any(all_pages_text):
+            return JsonResponse({'error': 'This PDF has no text to read. It may be a scan.'}, status=400)
         
         doc_ref = DB_CLIENT.collection('documents').document()
         batch = DB_CLIENT.batch()
-        all_pages_text = []
         
-        for i, page in enumerate(reader.pages):
-            raw_text = page.extract_text() or ""
-            cleaned_text = clean_text(raw_text)
-            all_pages_text.append(cleaned_text)
-            
+        for i, cleaned_text in enumerate(all_pages_text):
             page_ref = doc_ref.collection('pages').document(str(i))
             
             batch.set(page_ref, {
@@ -74,8 +72,8 @@ def upload_document(request):
         doc_ref.set({
             'user_id': user_id,
             'title': uploaded_file.name,
-            'summary': all_pages_text[0][:300] + "..." if all_pages_text else "No content found.",
-            'page_count': len(reader.pages),
+            'summary': next(filter(None, all_pages_text))[:300] + "...",
+            'page_count': len(all_pages_text),
             'created_at': firestore.SERVER_TIMESTAMP
         })
         
@@ -151,7 +149,7 @@ def get_document_content(request):
 @csrf_exempt
 @firebase_auth_required
 def chat_with_document(request):
-    """Answer a question using the three pages that share the most words with it."""
+    """Answer a question using the three pages that fit it best."""
     if request.method != 'POST': 
         return JsonResponse({'error': 'Method not allowed'}, status=405)
 
@@ -169,38 +167,19 @@ def chat_with_document(request):
         pages_ref = DB_CLIENT.collection('documents').document(doc_id).collection('pages')
         pages_stream = pages_ref.stream()
 
-        query_words = set(question.lower().split())
-        scored_pages = []
-
-        for page in pages_stream:
-            page_data = page.to_dict()
-            text = page_data.get('text', '').lower()
-            page_num = page_data.get('page_number', 0)
-            
-            score = 0
-            for word in query_words:
-                score += text.count(word)
-            
-            if score > 0:
-                scored_pages.append({
-                    'text': page_data.get('text', ''), 
-                    'score': score, 
-                    'index': page_num
-                })
-
-        top_pages = sorted(scored_pages, key=lambda x: x['score'], reverse=True)[:3]
-        
-        # Nothing matched, so fall back to the first page.
-        if not top_pages:
-            first_page = pages_ref.document('0').get()
-            if first_page.exists:
-                top_pages = [{'text': first_page.to_dict().get('text', ''), 'index': 0}]
+        pages = [page.to_dict() for page in pages_stream]
+        # With no match, fall back to the first page.
+        top_pages = best_pages(question, pages) or [p for p in pages if p['page_number'] == 0]
 
         rag_context = ""
-        for p in top_pages:
-            rag_context += f"--- Page {p['index']} ---\n{p['text']}\n\n"
+        for page in top_pages:
+            rag_context += f"[{page['page_number']}] {page['text']}\n\n"
 
         ai_response = ask_watsonx(rag_context, question)
+        
+        # Only point to a page the model was given.
+        if ai_response['reference_index'] not in [page['page_number'] for page in top_pages]:
+            ai_response['reference_index'] = None
         
         return JsonResponse(ai_response)
 

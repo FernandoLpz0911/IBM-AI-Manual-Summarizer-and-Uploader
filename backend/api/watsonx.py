@@ -105,21 +105,15 @@ Question:
         data = response.json()
         raw_text = data['results'][0]['generated_text']
 
-        # The model sometimes wraps the JSON in extra text, so take the outermost braces.
-        parsed_json = {}
-        try:
-            start_index = raw_text.find('{')
-            end_index = raw_text.rfind('}')
-            
-            if start_index != -1 and end_index != -1 and start_index < end_index:
-                json_string = raw_text[start_index : end_index + 1]
-                parsed_json = json.loads(json_string)
-            else:
-                parsed_json = {"answer": raw_text.strip(), "reference_index": None}
-
-        except json.JSONDecodeError:
-            clean_str = raw_text.replace("```json", "").replace("```", "").strip()
-            parsed_json = {"answer": clean_str, "reference_index": None}
+        # The model sometimes writes text around the JSON or goes on with a made-up next question,
+        # so read the first complete object and ignore the rest.
+        parsed_json = {"answer": raw_text.replace("```json", "").replace("```", "").strip()}
+        start_index = raw_text.find('{')
+        if start_index != -1:
+            try:
+                parsed_json, _ = json.JSONDecoder(strict=False).raw_decode(raw_text, start_index)
+            except json.JSONDecodeError:
+                pass
 
         final_answer = None
         
@@ -132,10 +126,11 @@ Question:
         if final_answer is None or str(final_answer).strip() == "":
              final_answer = "I'm sorry, I couldn't find a specific answer to that question in the document or my general knowledge."
 
-        return {
-            "answer": final_answer,
-            "reference_index": parsed_json.get("reference_index")
-        }
+        reference = parsed_json.get("reference_index")
+        if isinstance(reference, str) and reference.isdecimal():
+            reference = int(reference)
+
+        return {"answer": final_answer, "reference_index": reference}
 
     except Exception:
         logger.exception("Could not get an answer from watsonx")

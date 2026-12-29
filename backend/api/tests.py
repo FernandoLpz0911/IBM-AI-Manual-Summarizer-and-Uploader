@@ -1,9 +1,14 @@
+import io
 import json
 from unittest.mock import MagicMock, patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase
 
+from pypdf import PdfWriter
+
+from api.search import best_pages
+from api.views import clean_text
 from api.watsonx import UNAVAILABLE, ask_watsonx
 
 
@@ -67,6 +72,35 @@ class DocumentAccessTests(SimpleTestCase):
         response = self.client.post('/api/upload/', {'file': upload}, headers={'Authorization': 'Bearer test-token'})
         self.assertEqual(response.status_code, 400)
 
+    def upload(self, writer):
+        out = io.BytesIO()
+        writer.write(out)
+        upload = SimpleUploadedFile('manual.pdf', out.getvalue(), content_type='application/pdf')
+        return self.client.post('/api/upload/', {'file': upload}, headers={'Authorization': 'Bearer test-token'})
+
+    def test_upload_explains_a_pdf_without_text(self):
+        writer = PdfWriter()
+        writer.add_blank_page(200, 200)
+        with patch('api.views.DB_CLIENT') as db:
+            response = self.upload(writer)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('scan', response.json()['error'])
+        db.collection.assert_not_called()
+
+    def test_upload_explains_a_pdf_with_a_password(self):
+        writer = PdfWriter()
+        writer.add_blank_page(200, 200)
+        writer.encrypt('secret', algorithm='RC4-128')
+        response = self.upload(writer)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('password', response.json()['error'])
+
+    def test_chat_drops_a_page_the_model_was_not_given(self):
+        self.ask.return_value = {'answer': 'Daily.', 'reference_index': 99}
+        with patch('api.views.DB_CLIENT', database_with_document('ana')):
+            response = self.post('/api/chat/', {'question': 'valve', 'doc_id': 'd1'})
+        self.assertIsNone(response.json()['reference_index'])
+
     def test_errors_do_not_reach_the_visitor(self):
         with patch('api.views.DB_CLIENT', MagicMock(collection=MagicMock(side_effect=RuntimeError('db host 10.0.0.5')))):
             with self.assertLogs('api.views', 'ERROR'):
@@ -92,6 +126,44 @@ class WatsonxTests(SimpleTestCase):
     def test_uses_plain_text_when_there_is_no_json(self):
         self.assertEqual(self.ask(' Every 4 hours '), {'answer': 'Every 4 hours', 'reference_index': None})
 
+    def test_ignores_a_made_up_next_question(self):
+        text = '{"answer": "Every 4 hours", "reference_index": "2"}\n<|user|>\nAnd then? {"answer": "Never"}'
+        self.assertEqual(self.ask(text), {'answer': 'Every 4 hours', 'reference_index': 2})
+
+    def test_shows_broken_json_as_text(self):
+        self.assertEqual(self.ask('{"answer": oops')['answer'], '{"answer": oops')
+
     def test_ibm_errors_stay_in_the_log(self):
         with self.assertLogs('api.watsonx', 'ERROR'):
             self.assertEqual(self.ask('', status=500), UNAVAILABLE)
+
+
+class SearchTests(SimpleTestCase):
+    PAGES = [
+        {'page_number': 0, 'text': 'This is the introduction. It is for the operator and it is in the manual. ' * 20},
+        {'page_number': 1, 'text': 'Replace the filters every month.'},
+        {'page_number': 2, 'text': 'Open the valve. The pressure is on the gauge.'},
+    ]
+
+    def found(self, question):
+        return [page['page_number'] for page in best_pages(question, self.PAGES)]
+
+    def test_common_words_do_not_pick_the_page(self):
+        self.assertEqual(self.found('What is the pressure in the valve?'), [2])
+
+    def test_plurals_match(self):
+        self.assertEqual(self.found('When do I replace a filter?'), [1])
+
+    def test_nothing_fits(self):
+        self.assertEqual(self.found('What is it?'), [])
+        self.assertEqual(self.found('Who won the game?'), [])
+        self.assertEqual(best_pages('valve', []), [])
+
+
+class CleanTextTests(SimpleTestCase):
+    def test_joins_spaced_out_letters(self):
+        self.assertEqual(clean_text('N o t i c e  o f  c h a n g e'), 'Notice o f change')
+
+    def test_leaves_normal_text_alone(self):
+        self.assertEqual(clean_text('Take option B a day\n later'), 'Take option B a day later')
+        self.assertEqual(clean_text(None), '')
