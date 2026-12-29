@@ -1,7 +1,5 @@
-// src/components/RegisterScreen.tsx
 import React, { useState } from 'react';
 import { BookOpen, User as UserIcon, Building, Loader2 } from 'lucide-react';
-// Ensure this import path is correct for your project
 import { Theme } from '../types'; 
 
 interface RegisterScreenProps {

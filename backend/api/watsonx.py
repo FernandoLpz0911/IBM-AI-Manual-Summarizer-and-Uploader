@@ -25,14 +25,12 @@ def get_iam_token():
 def ask_watsonx(context_text, user_question):
     raw_text = "No output generated."
     try:
-        # 1. Setup
         access_token = get_iam_token()
         project_id = os.getenv("PROJECT_ID")
         
         if not project_id:
             return {"answer": "DEBUG: PROJECT_ID is missing in .env", "reference_index": None}
         
-        # 2. Prompt
         prompt_input = f"""<|system|>
 You are a helpful assistant for a manufacturing technician.
 CRITICAL: Output VALID JSON only.
@@ -95,7 +93,6 @@ Question:
             "Authorization": f"Bearer {access_token}"
         }
 
-        # 3. Request
         response = requests.post(url, headers=headers, json=body)
         
         if response.status_code != 200:
@@ -105,7 +102,7 @@ Question:
         raw_text = data['results'][0]['generated_text']
         print(f"DEBUG RAW AI OUTPUT: {raw_text}") 
 
-        # 4. Parsing
+        # The model sometimes wraps the JSON in extra text, so take the outermost braces.
         parsed_json = {}
         try:
             start_index = raw_text.find('{')
@@ -121,16 +118,14 @@ Question:
             clean_str = raw_text.replace("```json", "").replace("```", "").strip()
             parsed_json = {"answer": clean_str, "reference_index": None}
 
-        # 5. Normalize & Validate (THE FIX IS HERE)
         final_answer = None
         
-        # Check for various capitalization keys
+        # The model does not always use the key we asked for.
         for key in ["answer", "Answer", "ANSWER", "response"]:
             if key in parsed_json:
                 final_answer = parsed_json[key]
                 break
         
-        # If the answer is missing or empty string, provide a default text
         if final_answer is None or str(final_answer).strip() == "":
              final_answer = "I'm sorry, I couldn't find a specific answer to that question in the document or my general knowledge."
 
