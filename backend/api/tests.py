@@ -7,9 +7,9 @@ from django.test import SimpleTestCase
 
 from pypdf import PdfWriter
 
-from api.search import best_pages
-from api.views import clean_text
-from api.watsonx import UNAVAILABLE, ask_watsonx
+from api.search import best_pages, find_quote
+from api.views import NOT_IN_MANUAL, clean_text
+from api.watsonx import WatsonxError, ask_watsonx
 
 
 def database_with_document(owner):
@@ -36,7 +36,7 @@ class DocumentAccessTests(SimpleTestCase):
         verify.start()
         self.addCleanup(verify.stop)
 
-        ask = patch('api.views.ask_watsonx', return_value={'answer': 'Daily.', 'reference_index': 4})
+        ask = patch('api.views.ask_watsonx', return_value=('Daily.', 'check the valve  pressure daily'))
         self.ask = ask.start()
         self.addCleanup(ask.stop)
 
@@ -54,7 +54,12 @@ class DocumentAccessTests(SimpleTestCase):
     def test_chat_answers_from_your_own_document(self):
         with patch('api.views.DB_CLIENT', database_with_document('ana')):
             response = self.post('/api/chat/', {'question': 'valve', 'doc_id': 'd1'})
-        self.assertEqual(response.json()['answer'], 'Daily.')
+        self.assertEqual(response.json(), {
+            'answer': 'Daily.',
+            'reference_index': 4,
+            'quote': 'Check the valve pressure daily',
+            'closest_pages': [],
+        })
         self.assertIn('valve pressure', self.ask.call_args.args[0])
 
     def test_reading_refuses_someone_elses_document(self):
@@ -95,11 +100,48 @@ class DocumentAccessTests(SimpleTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn('password', response.json()['error'])
 
-    def test_chat_drops_a_page_the_model_was_not_given(self):
-        self.ask.return_value = {'answer': 'Daily.', 'reference_index': 99}
+    def chat(self, question):
         with patch('api.views.DB_CLIENT', database_with_document('ana')):
-            response = self.post('/api/chat/', {'question': 'valve', 'doc_id': 'd1'})
-        self.assertIsNone(response.json()['reference_index'])
+            return self.post('/api/chat/', {'question': question, 'doc_id': 'd1'})
+
+    def test_chat_refuses_an_answer_whose_quote_is_not_in_the_manual(self):
+        for reply in [('Weekly.', 'Check the valve pressure weekly.'), ('Daily.', None), (None, None)]:
+            self.ask.return_value = reply
+            data = self.chat('How often do I check the valve?').json()
+            self.assertEqual(data['answer'], NOT_IN_MANUAL)
+            self.assertIsNone(data['reference_index'])
+            self.assertEqual(data['closest_pages'], [4])
+
+    def test_chat_does_not_ask_the_model_when_no_page_fits(self):
+        self.assertEqual(self.chat('Who won the game?').json()['answer'], NOT_IN_MANUAL)
+        self.ask.assert_not_called()
+
+    def test_chat_says_when_the_model_is_down(self):
+        self.ask.side_effect = WatsonxError
+        self.assertEqual(self.chat('valve').status_code, 503)
+
+    def test_chat_refuses_a_very_long_question(self):
+        self.assertEqual(self.chat('valve ' * 300).status_code, 400)
+
+    def test_upload_refuses_large_files(self):
+        writer = PdfWriter()
+        for _ in range(3):
+            writer.add_blank_page(200, 200)
+        with patch('api.views.MAX_PAGES', 2):
+            self.assertIn('more than 2 pages', self.upload(writer).json()['error'])
+        with patch('api.views.MAX_FILE_MB', 0):
+            self.assertIn('larger than', self.upload(writer).json()['error'])
+
+    def test_delete_only_your_own_document(self):
+        db = database_with_document('ben')
+        with patch('api.views.DB_CLIENT', db):
+            self.assertEqual(self.post('/api/delete/', {'doc_id': 'd1'}).status_code, 404)
+        db.recursive_delete.assert_not_called()
+
+        db = database_with_document('ana')
+        with patch('api.views.DB_CLIENT', db):
+            self.assertEqual(self.post('/api/delete/', {'doc_id': 'd1'}).status_code, 200)
+        db.recursive_delete.assert_called_once()
 
     def test_errors_do_not_reach_the_visitor(self):
         with patch('api.views.DB_CLIENT', MagicMock(collection=MagicMock(side_effect=RuntimeError('db host 10.0.0.5')))):
@@ -118,24 +160,40 @@ class WatsonxTests(SimpleTestCase):
             return ask_watsonx('Some page text', 'A question')
 
     def test_reads_json_with_text_around_it(self):
-        self.assertEqual(
-            self.ask('Sure. {"answer": "Every 4 hours", "reference_index": 2} Done.'),
-            {'answer': 'Every 4 hours', 'reference_index': 2},
-        )
-
-    def test_uses_plain_text_when_there_is_no_json(self):
-        self.assertEqual(self.ask(' Every 4 hours '), {'answer': 'Every 4 hours', 'reference_index': None})
+        self.assertEqual(self.ask('Sure. {"answer": "Yes", "quote": "It is on."} Done.'), ('Yes', 'It is on.'))
 
     def test_ignores_a_made_up_next_question(self):
-        text = '{"answer": "Every 4 hours", "reference_index": "2"}\n<|user|>\nAnd then? {"answer": "Never"}'
-        self.assertEqual(self.ask(text), {'answer': 'Every 4 hours', 'reference_index': 2})
+        text = '{"answer": "Yes", "quote": "It is on."}\n<|user|>\nAnd then? {"answer": "Never"}'
+        self.assertEqual(self.ask(text), ('Yes', 'It is on.'))
 
-    def test_shows_broken_json_as_text(self):
-        self.assertEqual(self.ask('{"answer": oops')['answer'], '{"answer": oops')
+    def test_anything_but_json_is_not_an_answer(self):
+        self.assertEqual(self.ask('Every 4 hours'), (None, None))
+        self.assertEqual(self.ask('{"answer": oops'), (None, None))
 
     def test_ibm_errors_stay_in_the_log(self):
-        with self.assertLogs('api.watsonx', 'ERROR'):
-            self.assertEqual(self.ask('', status=500), UNAVAILABLE)
+        with self.assertLogs('api.watsonx', 'ERROR'), self.assertRaises(WatsonxError) as raised:
+            self.ask('', status=500)
+        self.assertEqual(str(raised.exception), '')
+
+
+class QuoteTests(SimpleTestCase):
+    PAGES = [
+        {'page_number': 3, 'text': 'Wear gloves.'},
+        {'page_number': 7, 'text': 'Tighten the bolt to 45 Nm. Then close the cover.'},
+    ]
+
+    def test_finds_the_page_and_the_printed_text(self):
+        self.assertEqual(
+            find_quote('tighten the  bolt to 45 nm', self.PAGES), (7, 'Tighten the bolt to 45 Nm')
+        )
+
+    def test_a_changed_number_is_not_a_quote(self):
+        self.assertEqual(find_quote('Tighten the bolt to 54 Nm.', self.PAGES), (None, None))
+        self.assertEqual(find_quote('Tighten the bolt to 4', self.PAGES), (None, None))
+
+    def test_a_word_or_two_is_not_a_quote(self):
+        for quote in [None, '', 'the bolt']:
+            self.assertEqual(find_quote(quote, self.PAGES), (None, None))
 
 
 class SearchTests(SimpleTestCase):

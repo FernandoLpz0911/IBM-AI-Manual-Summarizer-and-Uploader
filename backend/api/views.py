@@ -9,10 +9,15 @@ from firebase_admin import firestore
 
 from config.firebase_config import db as DB_CLIENT
 from .auth import firebase_auth_required
-from .search import best_pages
-from .watsonx import ask_watsonx
+from .search import best_pages, find_quote
+from .watsonx import UNAVAILABLE, WatsonxError, ask_watsonx
 
 logger = logging.getLogger(__name__)
+
+MAX_FILE_MB = 20
+MAX_PAGES = 500
+MAX_QUESTION = 1000
+NOT_IN_MANUAL = 'I could not find that in this manual.'
 
 def clean_text(text):
     """Tidy the spacing in text pulled out of a PDF."""
@@ -42,9 +47,13 @@ def upload_document(request):
         
         uploaded_file = request.FILES['file']
         user_id = request.user_id
+        if uploaded_file.size > MAX_FILE_MB * 1024 * 1024:
+            return JsonResponse({'error': f'This file is larger than {MAX_FILE_MB} MB'}, status=400)
 
         try:
             reader = PdfReader(uploaded_file)
+            if len(reader.pages) > MAX_PAGES:
+                return JsonResponse({'error': f'This PDF has more than {MAX_PAGES} pages'}, status=400)
             all_pages_text = [clean_text(page.extract_text()) for page in reader.pages]
         except PyPdfError:
             return JsonResponse({'error': 'This file is not a readable PDF, or it needs a password'}, status=400)
@@ -149,7 +158,7 @@ def get_document_content(request):
 @csrf_exempt
 @firebase_auth_required
 def chat_with_document(request):
-    """Answer a question using the three pages that fit it best."""
+    """Answer a question from the three pages that fit it best, or say it is not in the manual."""
     if request.method != 'POST': 
         return JsonResponse({'error': 'Method not allowed'}, status=405)
 
@@ -161,6 +170,9 @@ def chat_with_document(request):
         if not question or not doc_id:
             return JsonResponse({'error': 'Missing question or doc_id'}, status=400)
 
+        if len(question) > MAX_QUESTION:
+            return JsonResponse({'error': 'Please ask a shorter question'}, status=400)
+
         if not owns_document(doc_id, request.user_id):
             return JsonResponse({'error': 'Document not found'}, status=404)
 
@@ -168,21 +180,55 @@ def chat_with_document(request):
         pages_stream = pages_ref.stream()
 
         pages = [page.to_dict() for page in pages_stream]
-        # With no match, fall back to the first page.
-        top_pages = best_pages(question, pages) or [p for p in pages if p['page_number'] == 0]
+        top_pages = best_pages(question, pages)
+        not_found = {
+            'answer': NOT_IN_MANUAL,
+            'reference_index': None,
+            'quote': None,
+            'closest_pages': [page['page_number'] for page in top_pages],
+        }
+        if not top_pages:
+            return JsonResponse(not_found)
 
-        rag_context = ""
-        for page in top_pages:
-            rag_context += f"[{page['page_number']}] {page['text']}\n\n"
+        rag_context = "".join(f"[{page['page_number']}] {page['text']}\n\n" for page in top_pages)
+        answer, quote = ask_watsonx(rag_context, question)
 
-        ai_response = ask_watsonx(rag_context, question)
-        
-        # Only point to a page the model was given.
-        if ai_response['reference_index'] not in [page['page_number'] for page in top_pages]:
-            ai_response['reference_index'] = None
-        
-        return JsonResponse(ai_response)
+        # The model can make things up, so an answer only counts if the sentence it
+        # quotes is really on one of the pages.
+        page_number, quote = find_quote(quote, top_pages)
+        if not answer or page_number is None:
+            return JsonResponse(not_found)
+        return JsonResponse({
+            'answer': str(answer),
+            'reference_index': page_number,
+            'quote': quote,
+            'closest_pages': [],
+        })
 
+    except WatsonxError:
+        return JsonResponse({'error': UNAVAILABLE}, status=503)
     except Exception:
         logger.exception("Chat failed")
         return JsonResponse({'error': 'Could not answer this question'}, status=500)
+
+
+@csrf_exempt
+@firebase_auth_required
+def delete_document(request):
+    """Delete a document and all its pages."""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+
+    try:
+        doc_id = json.loads(request.body).get('doc_id')
+        if not doc_id:
+            return JsonResponse({'error': 'Missing doc_id'}, status=400)
+        if not owns_document(doc_id, request.user_id):
+            return JsonResponse({'error': 'Document not found'}, status=404)
+
+        DB_CLIENT.recursive_delete(DB_CLIENT.collection('documents').document(doc_id))
+        return JsonResponse({'message': 'Deleted'})
+
+    except Exception:
+        logger.exception("Deleting a document failed")
+        return JsonResponse({'error': 'Could not delete this document'}, status=500)

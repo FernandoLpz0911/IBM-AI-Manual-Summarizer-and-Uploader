@@ -41,3 +41,19 @@ def best_pages(question, pages, count=3):
             scored.append((score, page))
     scored.sort(key=lambda s: (-s[0], s[1]['page_number']))
     return [page for _, page in scored[:count]]
+
+
+def find_quote(quote, pages):
+    """Find a quoted sentence in the pages. Returns the page number and the text as printed there.
+
+    Spacing, punctuation and capitals may differ, the words and numbers may not.
+    """
+    wanted = re.findall(r'[^\W_]+', str(quote or ''))
+    if len(wanted) < 3:
+        return None, None
+    pattern = re.compile(r'\b' + r'[\W_]+'.join(map(re.escape, wanted)) + r'\b', re.IGNORECASE)
+    for page in pages:
+        found = pattern.search(page['text'])
+        if found:
+            return page['page_number'], found[0]
+    return None, None

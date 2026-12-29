@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   BookOpen, Upload, LogOut, FileText, 
-  Send, Loader2, ChevronRight, User as Sparkles,
-  Bot
+  Send, Loader2, ChevronRight, Sparkles,
+  Bot, Trash2, X
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { 
-  Auth, getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut 
+  Auth, getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut,
+  onAuthStateChanged, updateProfile
 } from 'firebase/auth'; 
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -28,7 +29,14 @@ try {
 }
 
 interface User { uid: string; email: string; name: string; }
-interface Message { id: string; sender: 'user' | 'ai'; text: string; referenceId?: number; }
+interface Message {
+  id: string;
+  sender: 'user' | 'ai';
+  text: string;
+  referenceId?: number | null;
+  quote?: string | null;
+  closestPages?: number[];
+}
 interface DocumentData {
   id: string;
   title: string;
@@ -37,9 +45,64 @@ interface DocumentData {
   content: string[];
   uploadDate: string;
   page_count?: number;
+  uploading?: boolean;
 }
 
 type ViewType = 'login' | 'register' | 'library' | 'document';
+
+// Firebase error codes in plain words.
+const AUTH_ERRORS: Record<string, string> = {
+  'auth/email-already-in-use': 'There is already an account with this email.',
+  'auth/weak-password': 'Please use a password with at least 6 characters.',
+  'auth/invalid-email': 'Please enter a valid email.',
+  'auth/invalid-credential': 'The email or password is not right.',
+  'auth/too-many-requests': 'Too many tries. Please wait a few minutes.',
+  'auth/network-request-failed': 'Could not connect. Check your internet.',
+};
+
+function authMessage(error: unknown, fallback: string) {
+  const code = (error as { code?: string })?.code ?? '';
+  return AUTH_ERRORS[code] ?? fallback;
+}
+
+async function api<T>(path: string, body?: object | FormData): Promise<T> {
+  const token = await auth.currentUser?.getIdToken();
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  const isForm = body instanceof FormData;
+  if (body && !isForm) headers['Content-Type'] = 'application/json';
+  const response = await fetch(`${API_URL}/api/${path}/`, {
+    method: body ? 'POST' : 'GET',
+    headers,
+    body: isForm ? body : body && JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+  return data;
+}
+
+function messageOf(error: unknown) {
+  // fetch throws a TypeError when it cannot reach the server.
+  if (error instanceof Error && !(error instanceof TypeError)) return error.message;
+  return 'Could not reach the server. Please try again.';
+}
+
+function uploadedOn(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(undefined, { dateStyle: 'medium' });
+}
+
+/** The page text with the quoted sentence marked. */
+function PageText({ text, quote }: { text: string; quote?: string | null }) {
+  const start = quote ? text.indexOf(quote) : -1;
+  if (!quote || start < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, start)}
+      <mark className="bg-indigo-500/40 text-white rounded px-0.5">{quote}</mark>
+      {text.slice(start + quote.length)}
+    </>
+  );
+}
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -49,6 +112,9 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [docLoading, setDocLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [checkingUser, setCheckingUser] = useState(true);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   
   const [chatInput, setChatInput] = useState('');
   const [chatMessages, setChatMessages] = useState<Message[]>([]);
@@ -66,129 +132,124 @@ export default function App() {
     }
   }, [chatMessages, isTyping]);
 
+  // Firebase remembers the sign-in, so a refresh keeps you in.
   useEffect(() => {
-    if (user) fetchLibrary();
-  }, [user]);
+    if (!auth) {
+      setCheckingUser(false);
+      return;
+    }
+    return onAuthStateChanged(auth, (account) => {
+      setCheckingUser(false);
+      if (account) {
+        const email = account.email || '';
+        setUser({ uid: account.uid, email, name: account.displayName || email });
+        setView('library');
+      } else {
+        openDocId.current = null;
+        setUser(null);
+        setDocuments([]);
+        setActiveDoc(null);
+        setChatMessages([]);
+        setView('login');
+      }
+    });
+  }, []);
+
+  const userId = user?.uid;
+  useEffect(() => {
+    if (userId) fetchLibrary();
+  }, [userId]);
 
   const fetchLibrary = async () => {
-  if (!auth.currentUser) return;
-  try {
-    const token = await auth.currentUser.getIdToken();
-    const response = await fetch(`${API_URL}/api/library/`, {
-      headers: { 'Authorization': `Bearer ${token}` }
-    });
-    const data = await response.json();
-    setDocuments(data.documents || []);
-  } catch (error) {
-    console.error("Failed to load library:", error);
-  }
-};
-
-  const fetchDocumentContent = async (docId: string) => {
-  if (!auth.currentUser) return [];
-  const token = await auth.currentUser.getIdToken();
-  const response = await fetch(`${API_URL}/api/doc-content/`, {
-    method: 'POST',
-    headers: { 
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ doc_id: docId })
-  });
-  if (!response.ok) throw new Error('Could not load document.');
-  const data = await response.json();
-  return data.content || [];
-};
+    try {
+      const data = await api<{ documents: DocumentData[] }>('library');
+      setDocuments(data.documents);
+    } catch (error) {
+      setNotice(messageOf(error));
+    }
+  };
 
   const handleDocumentClick = async (doc: DocumentData) => {
+    setNotice(null);
     setDocLoading(true);
     try {
-        const content = await fetchDocumentContent(doc.id);
-        openDocId.current = doc.id;
-        setActiveDoc({ ...doc, content: content });
-        setChatMessages([]);
-        setIsTyping(false);
-        setView('document');
-    } catch {
-        alert("Could not load document.");
+      const { content } = await api<{ content: string[] }>('doc-content', { doc_id: doc.id });
+      openDocId.current = doc.id;
+      setActiveDoc({ ...doc, content });
+      setChatMessages([]);
+      setIsTyping(false);
+      setView('document');
+    } catch (error) {
+      setNotice(messageOf(error));
     } finally {
-        setDocLoading(false);
+      setDocLoading(false);
     }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-  if (!e.target.files || e.target.files.length === 0) return;
-  if (!user) return;
+    const file = e.target.files?.[0];
+    if (!file) return;
+    // Lets the same file be picked again after an error.
+    e.target.value = '';
+    const formData = new FormData();
+    formData.append('file', file);
 
-  const file = e.target.files[0];
-  // Lets the same file be picked again after an error.
-  e.target.value = '';
-  const formData = new FormData();
-  formData.append('file', file);
-  
-  const tempId = Date.now().toString();
-  const tempDoc: DocumentData = {
-    id: tempId, title: file.name, summary: 'Uploading...', content: [], uploadDate: 'Just now'
+    const tempId = Date.now().toString();
+    setNotice(null);
+    setDocuments(prev => [
+      { id: tempId, title: file.name, summary: 'Uploading...', content: [], uploadDate: 'Just now', uploading: true },
+      ...prev,
+    ]);
+    try {
+      await api('upload', formData);
+      await fetchLibrary();
+    } catch (error) {
+      setNotice(messageOf(error));
+      setDocuments(prev => prev.filter(d => d.id !== tempId));
+    }
   };
-  setDocuments(prev => [tempDoc, ...prev]);
 
-  try {
-    const token = await auth.currentUser?.getIdToken();
-    const response = await fetch(`${API_URL}/api/upload/`, {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}` },
-      body: formData
-    });
+  const handleDelete = async (doc: DocumentData) => {
+    setConfirmDelete(null);
+    try {
+      await api('delete', { doc_id: doc.id });
+      setDocuments(prev => prev.filter(d => d.id !== doc.id));
+    } catch (error) {
+      setNotice(messageOf(error));
+    }
+  };
 
-    if (!response.ok) throw new Error((await response.json()).error);
-    fetchLibrary(); 
+  const handleSendMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const question = chatInput.trim();
+    if (!question || !activeDoc) return;
+    const isOpen = () => openDocId.current === activeDoc.id;
+    const addMessage = (message: Omit<Message, 'id'>) =>
+      setChatMessages(prev => [...prev, { ...message, id: String(prev.length) }]);
 
-  } catch (error) {
-    console.error("Upload Error:", error);
-    alert(error instanceof Error ? error.message : "Failed to upload PDF.");
-    setDocuments(prev => prev.filter(d => d.id !== tempId));
-  }
-};
-
-  const handleSendMessage = async (e?: React.FormEvent) => {
-  if (e) e.preventDefault();
-  if (!chatInput.trim() || !activeDoc) return;
-  const isOpen = () => openDocId.current === activeDoc.id;
-
-  const userMsg: Message = { id: Date.now().toString(), sender: 'user', text: chatInput };
-  setChatMessages(prev => [...prev, userMsg]);
-  setChatInput('');
-  setIsTyping(true);
-
-  try {
-    const token = await auth.currentUser?.getIdToken();
-    const response = await fetch(`${API_URL}/api/chat/`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        question: userMsg.text,
-        doc_id: activeDoc.id 
-      })
-    });
-    
-    const data = await response.json();
-    if (!isOpen()) return;
-    const aiMsg: Message = {
-      id: (Date.now() + 1).toString(),
-      sender: 'ai',
-      text: data.answer || "I'm sorry, I couldn't generate an answer.",
-      referenceId: data.reference_index 
-    };
-    setChatMessages(prev => [...prev, aiMsg]);
-  } catch {
-    if (isOpen()) setChatMessages(prev => [...prev, { id: Date.now().toString(), sender: 'ai', text: "Error connecting to AI server." }]);
-  } finally {
-    if (isOpen()) setIsTyping(false);
-  }
-};
+    addMessage({ sender: 'user', text: question });
+    setChatInput('');
+    setIsTyping(true);
+    try {
+      const data = await api<{
+        answer: string;
+        reference_index: number | null;
+        quote: string | null;
+        closest_pages: number[];
+      }>('chat', { question, doc_id: activeDoc.id });
+      if (isOpen()) addMessage({
+        sender: 'ai',
+        text: data.answer,
+        referenceId: data.reference_index,
+        quote: data.quote,
+        closestPages: data.closest_pages,
+      });
+    } catch (error) {
+      if (isOpen()) addMessage({ sender: 'ai', text: messageOf(error) });
+    } finally {
+      if (isOpen()) setIsTyping(false);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -200,15 +261,9 @@ export default function App() {
     const password = formData.get('password') as string;
 
     try {
-      const cred = await signInWithEmailAndPassword(auth, email, password);
-      setUser({ 
-          uid: cred.user.uid, 
-          email: cred.user.email || email, 
-          name: cred.user.displayName || 'User' 
-      });
-      setView('library');
-    } catch {
-        setAuthError("Invalid credentials.");
+      await signInWithEmailAndPassword(auth, email, password);
+    } catch (error) {
+        setAuthError(authMessage(error, 'Could not sign you in. Please try again.'));
     } finally { 
         setLoading(false); 
     }
@@ -233,24 +288,18 @@ export default function App() {
 
     try {
       const cred = await createUserWithEmailAndPassword(auth, email, password);
-      setUser({ uid: cred.user.uid, email: email, name: name || 'User' });
-      setView('library');
-    } catch (err) {
-        setAuthError(err instanceof Error ? err.message : 'Could not create your account.');
+      await updateProfile(cred.user, { displayName: name });
+      setUser({ uid: cred.user.uid, email, name });
+    } catch (error) {
+        setAuthError(authMessage(error, 'Could not create your account. Please try again.'));
     } finally { 
         setLoading(false); 
     }
 };
 
-  const handleLogout = async () => {
-    await signOut(auth);
-    openDocId.current = null;
-    setUser(null);
-    setDocuments([]);
-    setActiveDoc(null);
-    setChatMessages([]);
-    setView('login');
-  };
+  const handleLogout = () => signOut(auth).catch((error) => setNotice(messageOf(error)));
+
+  const goToPage = (page: number) => pageRefs.current[page]?.scrollIntoView({ behavior: 'smooth' });
 
   const renderAuthScreen = () => (
     <div className="min-h-screen bg-zinc-950 flex items-center justify-center p-4 text-zinc-200">
@@ -273,22 +322,22 @@ export default function App() {
         <form onSubmit={view === 'login' ? handleLogin : handleRegister} className="space-y-4">
           {view === 'register' && (
             <div className="space-y-1">
-              <label className="text-xs font-medium text-zinc-400 ml-1">Full Name</label>
-              <input name="name" className="w-full p-3 bg-zinc-950/50 border border-zinc-800 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" required />
+              <label htmlFor="name" className="text-xs font-medium text-zinc-400 ml-1">Full Name</label>
+              <input id="name" name="name" className="w-full p-3 bg-zinc-950/50 border border-zinc-800 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" required />
             </div>
           )}
           <div className="space-y-1">
-            <label className="text-xs font-medium text-zinc-400 ml-1">Email Address</label>
-            <input name="email" type="email" className="w-full p-3 bg-zinc-950/50 border border-zinc-800 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" required />
+            <label htmlFor="email" className="text-xs font-medium text-zinc-400 ml-1">Email Address</label>
+            <input id="email" name="email" type="email" className="w-full p-3 bg-zinc-950/50 border border-zinc-800 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" required />
           </div>
           <div className="space-y-1">
-            <label className="text-xs font-medium text-zinc-400 ml-1">Password</label>
-            <input name="password" type="password" className="w-full p-3 bg-zinc-950/50 border border-zinc-800 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" required />
+            <label htmlFor="password" className="text-xs font-medium text-zinc-400 ml-1">Password</label>
+            <input id="password" name="password" type="password" className="w-full p-3 bg-zinc-950/50 border border-zinc-800 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" required />
           </div>
           {view === 'register' && (
              <div className="space-y-1">
-             <label className="text-xs font-medium text-zinc-400 ml-1">Confirm Password</label>
-             <input name="confirmPassword" type="password" className="w-full p-3 bg-zinc-950/50 border border-zinc-800 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" required />
+             <label htmlFor="confirmPassword" className="text-xs font-medium text-zinc-400 ml-1">Confirm Password</label>
+             <input id="confirmPassword" name="confirmPassword" type="password" className="w-full p-3 bg-zinc-950/50 border border-zinc-800 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" required />
            </div>
           )}
           <button disabled={loading} className="w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white p-3 rounded-lg font-medium hover:opacity-90 transition-opacity flex justify-center items-center">
@@ -297,7 +346,7 @@ export default function App() {
         </form>
         
         <div className="mt-6 text-center pt-6 border-t border-white/5">
-          <button onClick={() => setView(view === 'login' ? 'register' : 'login')} className="text-zinc-400 text-sm hover:text-indigo-400 transition-colors">
+          <button onClick={() => { setAuthError(null); setView(view === 'login' ? 'register' : 'login'); }} className="text-zinc-400 text-sm hover:text-indigo-400 transition-colors">
             {view === 'login' ? "Don't have an account? Sign up" : 'Already have an account? Log in'}
           </button>
         </div>
@@ -306,7 +355,7 @@ export default function App() {
   );
 
   const renderLibrary = () => (
-    <div className="p-8 md:p-12 h-full overflow-y-auto bg-zinc-950">
+    <div className="p-6 md:p-12 flex-1 min-h-0 overflow-y-auto bg-zinc-950">
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-12 gap-4">
         <div>
             <h2 className="text-3xl font-bold text-white mb-2">Library</h2>
@@ -338,7 +387,7 @@ export default function App() {
             </div>
         ) : (
             documents.map(doc => (
-            <div key={doc.id} onClick={() => handleDocumentClick(doc)} className="group bg-zinc-900/50 border border-white/5 p-6 rounded-2xl hover:border-indigo-500/50 hover:bg-zinc-900 transition-all cursor-pointer relative overflow-hidden">
+            <div key={doc.id} className="group bg-zinc-900/50 border border-white/5 p-6 rounded-2xl hover:border-indigo-500/50 hover:bg-zinc-900 transition-all relative overflow-hidden">
                 <div className="absolute inset-0 bg-gradient-to-br from-indigo-500/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity"></div>
                 <div className="flex items-start justify-between mb-4 relative z-10">
                     <div className="p-3 bg-zinc-800 rounded-lg group-hover:bg-indigo-500/20 group-hover:text-indigo-400 transition-colors text-zinc-400">
@@ -346,10 +395,23 @@ export default function App() {
                     </div>
                     {doc.page_count && <span className="text-xs font-mono text-zinc-500 bg-zinc-950 px-2 py-1 rounded border border-zinc-800">{doc.page_count} PG</span>}
                 </div>
-                <h3 className="font-bold text-zinc-100 mb-2 truncate relative z-10 text-lg">{doc.title}</h3>
+                <h3 className="font-bold text-zinc-100 mb-2 truncate text-lg">
+                    <button disabled={doc.uploading} onClick={() => handleDocumentClick(doc)} className="after:absolute after:inset-0 after:z-10 max-w-full truncate text-left">{doc.title}</button>
+                </h3>
                 <p className="text-zinc-500 text-sm line-clamp-2 relative z-10 leading-relaxed">{doc.summary}</p>
-                <div className="mt-6 text-xs text-zinc-600 flex items-center gap-2 relative z-10">
-                    <span className="w-2 h-2 rounded-full bg-zinc-700"></span> {doc.uploadDate}
+                <div className="mt-6 text-xs text-zinc-500 flex items-center justify-between gap-2 min-h-8">
+                    {uploadedOn(doc.uploadDate)}
+                    {!doc.uploading && confirmDelete !== doc.id && (
+                        <button onClick={() => setConfirmDelete(doc.id)} aria-label={`Delete ${doc.title}`} className="relative z-20 p-2 -m-2 hover:text-red-400">
+                            <Trash2 size={16} />
+                        </button>
+                    )}
+                    {confirmDelete === doc.id && (
+                        <span className="relative z-20 flex gap-2">
+                            <button onClick={() => setConfirmDelete(null)} className="px-2 py-1.5 rounded text-zinc-300 hover:bg-white/5">Keep</button>
+                            <button onClick={() => handleDelete(doc)} className="px-2 py-1.5 rounded bg-red-600 text-white hover:bg-red-500">Delete</button>
+                        </span>
+                    )}
                 </div>
             </div>
             ))
@@ -357,6 +419,14 @@ export default function App() {
       </div>
     </div>
   );
+
+  if (checkingUser) {
+    return (
+      <div className="min-h-screen bg-zinc-950 flex items-center justify-center" role="status" aria-label="Loading">
+        <Loader2 className="animate-spin text-indigo-500 w-8 h-8" />
+      </div>
+    );
+  }
 
   if (!user) return renderAuthScreen();
 
@@ -394,31 +464,48 @@ export default function App() {
         </div>
       </aside>
 
-      <main className="flex-1 md:ml-64 h-screen overflow-hidden">
+      <main className="flex-1 min-w-0 md:ml-64 h-dvh overflow-hidden flex flex-col">
+        <header className="md:hidden flex items-center justify-between px-4 py-2 border-b border-white/5">
+          <button onClick={() => setView('library')} className="flex items-center gap-2 py-2 font-bold text-white">
+            <BookOpen className="w-5 h-5 text-indigo-400" /> DocuMind
+          </button>
+          <button onClick={handleLogout} className="flex items-center gap-2 py-2 text-sm text-zinc-300">
+            <LogOut size={16} /> Sign out
+          </button>
+        </header>
+
+        {notice && (
+          <div role="alert" className="flex items-center justify-between gap-4 bg-red-500/10 border-b border-red-500/20 text-red-300 px-4 py-2 text-sm">
+            {notice}
+            <button onClick={() => setNotice(null)} aria-label="Dismiss" className="p-2"><X size={16} /></button>
+          </div>
+        )}
+
         {view === 'library' && renderLibrary()}
         
         {view === 'document' && activeDoc && (
-          <div className="flex h-full flex-col lg:flex-row"> 
+          <div className="flex flex-1 min-h-0 flex-col lg:flex-row">
             
             <div className="w-full lg:w-[55%] h-1/2 lg:h-full flex flex-col border-b lg:border-b-0 lg:border-r border-white/5 bg-zinc-950 relative">
                 <div className="h-16 flex items-center justify-between px-6 border-b border-white/5 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-10">
                      <div className="flex items-center gap-4 overflow-hidden">
-                        <button onClick={() => setView('library')} className="text-zinc-500 hover:text-white transition-colors">
+                        <button onClick={() => setView('library')} aria-label="Back to library" className="text-zinc-500 hover:text-white transition-colors">
                             <ChevronRight className="rotate-180 w-5 h-5"/> 
                         </button>
                         <h1 className="font-semibold text-zinc-200 truncate">{activeDoc.title}</h1>
                      </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-8 lg:p-12 scroll-smooth">
+                <div className="flex-1 overflow-y-auto p-6 lg:p-12 scroll-smooth">
                     <div className="max-w-3xl mx-auto space-y-6">
                         {activeDoc.content.map((paragraph, i) => {
-                            const isReferenced = chatMessages.some(m => m.referenceId === i);
+                            const reference = [...chatMessages].reverse().find(m => m.referenceId === i);
+                            const isReferenced = reference !== undefined;
                             return (
                                 <div key={i} ref={el => { pageRefs.current[i] = el; }} className={`relative transition-all duration-500 ${isReferenced ? 'bg-indigo-500/10 p-4 -mx-4 rounded-lg' : ''}`}>
-                                    <span className="absolute -left-8 md:-left-12 top-1 text-[10px] font-mono text-zinc-700 select-none opacity-0 hover:opacity-100">{i + 1}</span>
+                                    <span className="block mb-1 text-xs text-zinc-500 select-none">Page {i + 1}</span>
                                     <p className={`text-lg leading-relaxed ${isReferenced ? 'text-indigo-100' : 'text-zinc-300'}`}>
-                                        {paragraph}
+                                        <PageText text={paragraph} quote={reference?.quote} />
                                     </p>
                                 </div>
                             )
@@ -450,9 +537,20 @@ export default function App() {
                         : 'bg-zinc-800 border border-white/5 text-zinc-200 rounded-bl-sm'
                     }`}>
                       <p>{msg.text}</p>
+                      {msg.quote && (
+                          <blockquote className="mt-3 text-zinc-400 italic">“{msg.quote}”</blockquote>
+                      )}
+                      {msg.closestPages && msg.closestPages.length > 0 && (
+                          <p className="mt-3 text-xs text-zinc-400">
+                              Closest pages:{' '}
+                              {msg.closestPages.map((page) => (
+                                  <button key={page} onClick={() => goToPage(page)} className="px-2 py-1.5 text-indigo-300 underline">{page + 1}</button>
+                              ))}
+                          </p>
+                      )}
                       {msg.referenceId !== undefined && msg.referenceId !== null && (
                           <button 
-                            onClick={() => pageRefs.current[msg.referenceId!]?.scrollIntoView({ behavior: 'smooth' })}
+                            onClick={() => goToPage(msg.referenceId!)}
                             className="mt-3 flex items-center gap-2 text-xs font-medium text-indigo-300 bg-indigo-500/10 px-2 py-1.5 rounded hover:bg-indigo-500/20 transition-colors w-fit"
                           >
                               <BookOpen size={12}/> Page {msg.referenceId + 1}
@@ -477,11 +575,14 @@ export default function App() {
                   <input 
                     value={chatInput} 
                     onChange={(e) => setChatInput(e.target.value)} 
+                    aria-label="Your question"
+                    maxLength={1000}
                     placeholder="Ask something about the document..." 
                     className="w-full pl-4 pr-12 py-4 bg-zinc-950 border border-zinc-800 rounded-xl outline-none text-zinc-200 placeholder-zinc-600 focus:border-indigo-500/50 focus:ring-1 focus:ring-indigo-500/50 transition-all shadow-inner" 
                   />
                   <button 
-                    type="submit" 
+                    type="submit"
+                    aria-label="Send"
                     disabled={isTyping || !chatInput} 
                     className="absolute right-2 top-2 bottom-2 aspect-square bg-indigo-600 text-white rounded-lg hover:bg-indigo-500 disabled:opacity-50 disabled:hover:bg-indigo-600 flex items-center justify-center transition-colors shadow-lg shadow-indigo-900/20"
                   >
@@ -489,7 +590,7 @@ export default function App() {
                   </button>
                 </form>
                 <div className="text-center mt-2">
-                    <p className="text-[10px] text-zinc-600">AI responses can be inaccurate. Verify with document source.</p>
+                    <p className="text-xs text-zinc-500">Answers come only from this manual. Check the quoted page before you act on one.</p>
                 </div>
               </div>
             </div>

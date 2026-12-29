@@ -1,6 +1,6 @@
 # DocuMind AI
 
-Upload a PDF manual and ask questions about it. Each answer comes from IBM watsonx and points to the page it used. I built it with Esteban Garcia Taquez and Andres Popoca.
+Upload a PDF manual and ask questions about it. Each answer comes from IBM watsonx and shows the sentence and page it came from. I built it with Esteban Garcia Taquez and Andres Popoca.
 
 Live demo: https://ibm-ai-manual-summarizer-and-upload.vercel.app
 
@@ -10,7 +10,11 @@ Live demo: https://ibm-ai-manual-summarizer-and-upload.vercel.app
 
 You sign in with an email and password through Firebase. When you upload a PDF, the Django backend pulls out the text with pypdf and saves it to Firestore one page at a time.
 
-When you ask a question, the backend finds the three pages that fit it best and sends them to the Granite 3 8B Instruct model. It uses BM25, a standard search formula where rare words count more than common ones. If nothing matches, it sends the first page.
+When you ask a question, the backend finds the three pages that fit it best and sends them to the Granite 3 8B Instruct model. It uses BM25, a standard search formula where rare words count more than common ones.
+
+The model has to return the sentence its answer comes from. The backend looks for that sentence on those pages, word for word. If it is not there, you see "I could not find that in this manual" and links to the closest pages instead of a guess. You can click an answer to go to its page, where the sentence is marked.
+
+Files can be up to 20 MB and 500 pages. Scans without text do not work yet.
 
 The frontend is React and TypeScript, built with Vite and Tailwind. It runs on Vercel and the backend runs on Render.
 

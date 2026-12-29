@@ -9,7 +9,12 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-UNAVAILABLE = {"answer": "The assistant is not available right now. Please try again later.", "reference_index": None}
+UNAVAILABLE = "The assistant is not available right now. Please try again later."
+
+
+class WatsonxError(Exception):
+    """watsonx could not be reached or refused the request."""
+
 
 def get_iam_token():
     api_key = os.getenv("WATSONX_APIKEY")
@@ -28,6 +33,7 @@ def get_iam_token():
         raise Exception(f"Failed to get IAM token: {response.text}")
 
 def ask_watsonx(context_text, user_question):
+    """Return the answer and the sentence it came from. Both are None when the pages do not say."""
     try:
         access_token = get_iam_token()
         project_id = os.getenv("PROJECT_ID")
@@ -36,18 +42,18 @@ def ask_watsonx(context_text, user_question):
             raise Exception("PROJECT_ID is not set")
         
         prompt_input = f"""<|system|>
-You are a helpful assistant for a manufacturing technician.
+You answer questions from a technician about one manual.
 CRITICAL: Output VALID JSON only.
 
 INSTRUCTIONS:
-1. Search "Context" for the answer. Return "reference_index".
-2. If not found (e.g. general knowledge), use your own knowledge and set "reference_index": null.
-3. If you absolutely cannot answer, return "answer": "I could not find an answer."
+1. Use only the pages in "Context". Never use your own knowledge.
+2. "quote" is the sentence that gives the answer, copied word for word from the page.
+3. If the pages do not answer the question, set "answer" and "quote" to null.
 
 FORMAT:
 {{
-    "answer": "...",
-    "reference_index": <number OR null>
+    "answer": "..." OR null,
+    "quote": "..." OR null
 }}
 
 <|user|>
@@ -60,8 +66,21 @@ When should I shut down the system?
 
 <|assistant|>
 {{
-    "answer": "You must initiate the emergency shutdown sequence immediately if the pressure exceeds 50 PSI.",
-    "reference_index": 1
+    "answer": "Start the emergency shutdown sequence as soon as the pressure exceeds 50 PSI.",
+    "quote": "If the pressure exceeds 50 PSI, initiate the emergency shutdown sequence immediately."
+}}
+
+<|user|>
+Context:
+[0] The safety valve pressure must be checked every 4 hours.
+
+Question:
+How do I change the oil?
+
+<|assistant|>
+{{
+    "answer": null,
+    "quote": null
 }}
 
 <|user|>
@@ -107,31 +126,15 @@ Question:
 
         # The model sometimes writes text around the JSON or goes on with a made-up next question,
         # so read the first complete object and ignore the rest.
-        parsed_json = {"answer": raw_text.replace("```json", "").replace("```", "").strip()}
         start_index = raw_text.find('{')
-        if start_index != -1:
-            try:
-                parsed_json, _ = json.JSONDecoder(strict=False).raw_decode(raw_text, start_index)
-            except json.JSONDecodeError:
-                pass
+        if start_index == -1:
+            return None, None
+        try:
+            reply, _ = json.JSONDecoder(strict=False).raw_decode(raw_text, start_index)
+        except json.JSONDecodeError:
+            return None, None
+        return reply.get("answer"), reply.get("quote")
 
-        final_answer = None
-        
-        # The model does not always use the key we asked for.
-        for key in ["answer", "Answer", "ANSWER", "response"]:
-            if key in parsed_json:
-                final_answer = parsed_json[key]
-                break
-        
-        if final_answer is None or str(final_answer).strip() == "":
-             final_answer = "I'm sorry, I couldn't find a specific answer to that question in the document or my general knowledge."
-
-        reference = parsed_json.get("reference_index")
-        if isinstance(reference, str) and reference.isdecimal():
-            reference = int(reference)
-
-        return {"answer": final_answer, "reference_index": reference}
-
-    except Exception:
+    except Exception as error:
         logger.exception("Could not get an answer from watsonx")
-        return UNAVAILABLE
+        raise WatsonxError from error
