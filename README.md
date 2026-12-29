@@ -31,3 +31,12 @@ The frontend is React and TypeScript, built with Vite and Tailwind. It runs on V
    ```
 
    The frontend runs on http://localhost:5173 and the backend on http://localhost:8000. Set `VITE_API_URL` if the backend runs elsewhere.
+
+Set `DJANGO_SECRET_KEY` where the backend is hosted. Leave `DJANGO_DEBUG` unset there. Docker Compose turns it on for local work.
+
+## Checks
+
+```bash
+cd backend && python manage.py test api
+cd frontend && npm run lint && npm run build
+```

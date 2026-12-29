@@ -1,6 +1,8 @@
 import json
+import logging
 import re
 from pypdf import PdfReader
+from pypdf.errors import PyPdfError
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from firebase_admin import firestore
@@ -8,6 +10,8 @@ from firebase_admin import firestore
 from config.firebase_config import db as DB_CLIENT
 from .auth import firebase_auth_required
 from .watsonx import ask_watsonx
+
+logger = logging.getLogger(__name__)
 
 def clean_text(text):
     """Tidy the spacing in text pulled out of a PDF."""
@@ -39,7 +43,10 @@ def upload_document(request):
         uploaded_file = request.FILES['file']
         user_id = request.user_id
 
-        reader = PdfReader(uploaded_file)
+        try:
+            reader = PdfReader(uploaded_file)
+        except PyPdfError:
+            return JsonResponse({'error': 'This file is not a readable PDF'}, status=400)
         
         doc_ref = DB_CLIENT.collection('documents').document()
         batch = DB_CLIENT.batch()
@@ -79,9 +86,9 @@ def upload_document(request):
             'content': all_pages_text
         })
 
-    except Exception as e:
-        print(f"Upload Error: {e}")
-        return JsonResponse({'error': str(e)}, status=500)
+    except Exception:
+        logger.exception("Upload failed")
+        return JsonResponse({'error': 'Could not save this document'}, status=500)
 
 
 @firebase_auth_required 
@@ -136,8 +143,9 @@ def get_document_content(request):
             
         return JsonResponse({'content': full_content})
 
-    except Exception as e:
-        return JsonResponse({'error': str(e)}, status=500)
+    except Exception:
+        logger.exception("Reading a document failed")
+        return JsonResponse({'error': 'Could not open this document'}, status=500)
 
 
 @csrf_exempt
@@ -196,6 +204,6 @@ def chat_with_document(request):
         
         return JsonResponse(ai_response)
 
-    except Exception as e:
-        print(f"Chat Error: {e}")
-        return JsonResponse({'error': str(e)}, status=500)
+    except Exception:
+        logger.exception("Chat failed")
+        return JsonResponse({'error': 'Could not answer this question'}, status=500)

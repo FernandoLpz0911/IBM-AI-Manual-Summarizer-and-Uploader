@@ -4,9 +4,9 @@ import {
   Send, Loader2, ChevronRight, User as Sparkles,
   Search, Bot
 } from 'lucide-react';
-import { initializeApp, FirebaseApp } from 'firebase/app';
+import { initializeApp } from 'firebase/app';
 import { 
-  getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword 
+  Auth, getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword 
 } from 'firebase/auth'; 
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -20,11 +20,9 @@ const firebaseConfig = {
   appId: "YOUR_APP_ID" 
 };
 
-let firebaseApp: FirebaseApp;
-let auth: any;
+let auth: Auth;
 try {
-  firebaseApp = initializeApp(firebaseConfig);
-  auth = getAuth(firebaseApp);
+  auth = getAuth(initializeApp(firebaseConfig));
 } catch (error) {
   console.error("Firebase Init Error:", error);
 }
@@ -139,12 +137,12 @@ export default function App() {
       body: formData
     });
 
-    if (!response.ok) throw new Error('Upload failed');
+    if (!response.ok) throw new Error((await response.json()).error);
     fetchLibrary(); 
 
   } catch (error) {
     console.error("Upload Error:", error);
-    alert("Failed to upload PDF.");
+    alert(error instanceof Error ? error.message : "Failed to upload PDF.");
     setDocuments(prev => prev.filter(d => d.id !== tempId));
   }
 };
@@ -203,8 +201,8 @@ export default function App() {
           email: cred.user.email || email, 
           name: cred.user.displayName || 'User' 
       });
-    } catch (err: any) { 
-        setAuthError("Invalid credentials."); 
+    } catch {
+        setAuthError("Invalid credentials.");
     } finally { 
         setLoading(false); 
     }
@@ -230,8 +228,8 @@ export default function App() {
     try {
       const cred = await createUserWithEmailAndPassword(auth, email, password);
       setUser({ uid: cred.user.uid, email: email, name: name || 'User' });
-    } catch (err: any) { 
-        setAuthError(err.message); 
+    } catch (err) {
+        setAuthError(err instanceof Error ? err.message : 'Could not create your account.');
     } finally { 
         setLoading(false); 
     }

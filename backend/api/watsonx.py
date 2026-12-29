@@ -1,10 +1,15 @@
-import requests
-import os
 import json
-import re
+import logging
+import os
+
+import requests
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+UNAVAILABLE = {"answer": "The assistant is not available right now. Please try again later.", "reference_index": None}
 
 def get_iam_token():
     api_key = os.getenv("WATSONX_APIKEY")
@@ -15,7 +20,7 @@ def get_iam_token():
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
     data = f"grant_type=urn:ibm:params:oauth:grant-type:apikey&apikey={api_key}"
 
-    response = requests.post(url, headers=headers, data=data)
+    response = requests.post(url, headers=headers, data=data, timeout=15)
     
     if response.status_code == 200:
         return response.json()["access_token"]
@@ -23,13 +28,12 @@ def get_iam_token():
         raise Exception(f"Failed to get IAM token: {response.text}")
 
 def ask_watsonx(context_text, user_question):
-    raw_text = "No output generated."
     try:
         access_token = get_iam_token()
         project_id = os.getenv("PROJECT_ID")
         
         if not project_id:
-            return {"answer": "DEBUG: PROJECT_ID is missing in .env", "reference_index": None}
+            raise Exception("PROJECT_ID is not set")
         
         prompt_input = f"""<|system|>
 You are a helpful assistant for a manufacturing technician.
@@ -93,14 +97,13 @@ Question:
             "Authorization": f"Bearer {access_token}"
         }
 
-        response = requests.post(url, headers=headers, json=body)
+        response = requests.post(url, headers=headers, json=body, timeout=60)
         
         if response.status_code != 200:
-            return {"answer": f"IBM ERROR: {response.status_code} - {response.text}", "reference_index": None}
+            raise Exception(f"watsonx answered {response.status_code}: {response.text}")
 
         data = response.json()
         raw_text = data['results'][0]['generated_text']
-        print(f"DEBUG RAW AI OUTPUT: {raw_text}") 
 
         # The model sometimes wraps the JSON in extra text, so take the outermost braces.
         parsed_json = {}
@@ -134,5 +137,6 @@ Question:
             "reference_index": parsed_json.get("reference_index")
         }
 
-    except Exception as e:
-        return {"answer": f"PYTHON SYSTEM ERROR: {str(e)}", "reference_index": None}
+    except Exception:
+        logger.exception("Could not get an answer from watsonx")
+        return UNAVAILABLE
