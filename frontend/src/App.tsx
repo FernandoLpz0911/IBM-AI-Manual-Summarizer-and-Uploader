@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
-  BookOpen, Upload, Users, LogOut, FileText, 
+  BookOpen, Upload, LogOut, FileText, 
   Send, Loader2, ChevronRight, User as Sparkles,
-  Search, Bot
+  Bot
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { 
-  Auth, getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword 
+  Auth, getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut 
 } from 'firebase/auth'; 
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -55,6 +55,9 @@ export default function App() {
   const [isTyping, setIsTyping] = useState(false);
   
   const chatContainerRef = useRef<HTMLDivElement>(null);
+  const pageRefs = useRef<(HTMLDivElement | null)[]>([]);
+  // Answers can arrive after another document was opened.
+  const openDocId = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -83,32 +86,30 @@ export default function App() {
 
   const fetchDocumentContent = async (docId: string) => {
   if (!auth.currentUser) return [];
-  try {
-    const token = await auth.currentUser.getIdToken();
-    const response = await fetch(`${API_URL}/api/doc-content/`, {
-      method: 'POST',
-      headers: { 
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ doc_id: docId })
-    });
-    const data = await response.json();
-    return data.content || [];
-  } catch (error) {
-    console.error("Failed to load content:", error);
-    return [];
-  }
+  const token = await auth.currentUser.getIdToken();
+  const response = await fetch(`${API_URL}/api/doc-content/`, {
+    method: 'POST',
+    headers: { 
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ doc_id: docId })
+  });
+  if (!response.ok) throw new Error('Could not load document.');
+  const data = await response.json();
+  return data.content || [];
 };
 
   const handleDocumentClick = async (doc: DocumentData) => {
     setDocLoading(true);
     try {
         const content = await fetchDocumentContent(doc.id);
+        openDocId.current = doc.id;
         setActiveDoc({ ...doc, content: content });
         setChatMessages([]);
+        setIsTyping(false);
         setView('document');
-    } catch (e) {
+    } catch {
         alert("Could not load document.");
     } finally {
         setDocLoading(false);
@@ -120,6 +121,8 @@ export default function App() {
   if (!user) return;
 
   const file = e.target.files[0];
+  // Lets the same file be picked again after an error.
+  e.target.value = '';
   const formData = new FormData();
   formData.append('file', file);
   
@@ -150,6 +153,7 @@ export default function App() {
   const handleSendMessage = async (e?: React.FormEvent) => {
   if (e) e.preventDefault();
   if (!chatInput.trim() || !activeDoc) return;
+  const isOpen = () => openDocId.current === activeDoc.id;
 
   const userMsg: Message = { id: Date.now().toString(), sender: 'user', text: chatInput };
   setChatMessages(prev => [...prev, userMsg]);
@@ -171,6 +175,7 @@ export default function App() {
     });
     
     const data = await response.json();
+    if (!isOpen()) return;
     const aiMsg: Message = {
       id: (Date.now() + 1).toString(),
       sender: 'ai',
@@ -178,10 +183,10 @@ export default function App() {
       referenceId: data.reference_index 
     };
     setChatMessages(prev => [...prev, aiMsg]);
-  } catch (error) {
-    setChatMessages(prev => [...prev, { id: Date.now().toString(), sender: 'ai', text: "Error connecting to AI server." }]);
+  } catch {
+    if (isOpen()) setChatMessages(prev => [...prev, { id: Date.now().toString(), sender: 'ai', text: "Error connecting to AI server." }]);
   } finally {
-    setIsTyping(false);
+    if (isOpen()) setIsTyping(false);
   }
 };
 
@@ -201,6 +206,7 @@ export default function App() {
           email: cred.user.email || email, 
           name: cred.user.displayName || 'User' 
       });
+      setView('library');
     } catch {
         setAuthError("Invalid credentials.");
     } finally { 
@@ -228,12 +234,23 @@ export default function App() {
     try {
       const cred = await createUserWithEmailAndPassword(auth, email, password);
       setUser({ uid: cred.user.uid, email: email, name: name || 'User' });
+      setView('library');
     } catch (err) {
         setAuthError(err instanceof Error ? err.message : 'Could not create your account.');
     } finally { 
         setLoading(false); 
     }
 };
+
+  const handleLogout = async () => {
+    await signOut(auth);
+    openDocId.current = null;
+    setUser(null);
+    setDocuments([]);
+    setActiveDoc(null);
+    setChatMessages([]);
+    setView('login');
+  };
 
   const renderAuthScreen = () => (
     <div className="min-h-screen bg-zinc-950 flex items-center justify-center p-4 text-zinc-200">
@@ -359,9 +376,6 @@ export default function App() {
           <button onClick={() => setView('library')} className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all ${view === 'library' ? 'bg-white/5 text-white' : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/5'}`}>
             <BookOpen size={18} /> Library
           </button>
-          <button className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-zinc-500 hover:text-zinc-300 hover:bg-white/5 transition-all opacity-50 cursor-not-allowed">
-            <Users size={18} /> Team <span className="ml-auto text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-500">SOON</span>
-          </button>
         </nav>
 
         <div className="p-4 border-t border-white/5">
@@ -371,9 +385,9 @@ export default function App() {
                 </div>
                 <div className="flex-1 overflow-hidden">
                     <p className="text-xs font-medium text-white truncate">{user.name}</p>
-                    <p className="text-[10px] text-zinc-500 truncate">Pro Plan</p>
+                    <p className="text-[10px] text-zinc-500 truncate">{user.email}</p>
                 </div>
-                <button onClick={() => setUser(null)} className="text-zinc-500 hover:text-red-400 transition-colors p-1">
+                <button onClick={handleLogout} aria-label="Sign out" className="text-zinc-500 hover:text-red-400 transition-colors p-1">
                     <LogOut size={16} />
                 </button>
             </div>
@@ -394,9 +408,6 @@ export default function App() {
                         </button>
                         <h1 className="font-semibold text-zinc-200 truncate">{activeDoc.title}</h1>
                      </div>
-                     <div className="flex gap-2">
-                        <button className="p-2 text-zinc-500 hover:bg-white/5 rounded-lg transition-colors"><Search size={18}/></button>
-                     </div>
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-8 lg:p-12 scroll-smooth">
@@ -404,8 +415,8 @@ export default function App() {
                         {activeDoc.content.map((paragraph, i) => {
                             const isReferenced = chatMessages.some(m => m.referenceId === i);
                             return (
-                                <div key={i} className={`relative transition-all duration-500 ${isReferenced ? 'bg-indigo-500/10 p-4 -mx-4 rounded-lg' : ''}`}>
-                                    <span className="absolute -left-8 md:-left-12 top-1 text-[10px] font-mono text-zinc-700 select-none opacity-0 hover:opacity-100">{i}</span>
+                                <div key={i} ref={el => { pageRefs.current[i] = el; }} className={`relative transition-all duration-500 ${isReferenced ? 'bg-indigo-500/10 p-4 -mx-4 rounded-lg' : ''}`}>
+                                    <span className="absolute -left-8 md:-left-12 top-1 text-[10px] font-mono text-zinc-700 select-none opacity-0 hover:opacity-100">{i + 1}</span>
                                     <p className={`text-lg leading-relaxed ${isReferenced ? 'text-indigo-100' : 'text-zinc-300'}`}>
                                         {paragraph}
                                     </p>
@@ -441,12 +452,10 @@ export default function App() {
                       <p>{msg.text}</p>
                       {msg.referenceId !== undefined && msg.referenceId !== null && (
                           <button 
-                            onClick={() => {
-                                // Simple logic to scroll to paragraph would go here
-                            }}
+                            onClick={() => pageRefs.current[msg.referenceId!]?.scrollIntoView({ behavior: 'smooth' })}
                             className="mt-3 flex items-center gap-2 text-xs font-medium text-indigo-300 bg-indigo-500/10 px-2 py-1.5 rounded hover:bg-indigo-500/20 transition-colors w-fit"
                           >
-                              <BookOpen size={12}/> Reference: Paragraph {msg.referenceId}
+                              <BookOpen size={12}/> Page {msg.referenceId + 1}
                           </button>
                       )}
                     </div>
