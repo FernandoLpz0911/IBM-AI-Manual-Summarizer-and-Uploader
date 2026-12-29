@@ -11,7 +11,6 @@ import {
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
-/** CONFIGURATION */
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
   authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
@@ -30,7 +29,6 @@ try {
   console.error("Firebase Init Error:", error);
 }
 
-/** INTERFACES */
 interface User { uid: string; email: string; name: string; }
 interface Message { id: string; sender: 'user' | 'ai'; text: string; referenceId?: number; }
 interface DocumentData {
@@ -46,7 +44,6 @@ interface DocumentData {
 type ViewType = 'login' | 'register' | 'library' | 'document';
 
 export default function App() {
-  // --- State ---
   const [user, setUser] = useState<User | null>(null);
   const [view, setView] = useState<ViewType>('login');
   const [documents, setDocuments] = useState<DocumentData[]>([]);
@@ -55,7 +52,6 @@ export default function App() {
   const [docLoading, setDocLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   
-  // Chat State
   const [chatInput, setChatInput] = useState('');
   const [chatMessages, setChatMessages] = useState<Message[]>([]);
   const [isTyping, setIsTyping] = useState(false);
@@ -63,7 +59,6 @@ export default function App() {
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // --- EFFECTS ---
   useEffect(() => {
     if (chatContainerRef.current) {
       chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
@@ -74,12 +69,10 @@ export default function App() {
     if (user) fetchLibrary();
   }, [user]);
 
-  // --- API ACTIONS ---
   const fetchLibrary = async () => {
   if (!auth.currentUser) return;
   try {
     const token = await auth.currentUser.getIdToken();
-    // CHANGED: Uses API_URL instead of hardcoded string
     const response = await fetch(`${API_URL}/api/library/`, {
       headers: { 'Authorization': `Bearer ${token}` }
     });
@@ -94,7 +87,6 @@ export default function App() {
   if (!auth.currentUser) return [];
   try {
     const token = await auth.currentUser.getIdToken();
-    // CHANGED: Uses API_URL
     const response = await fetch(`${API_URL}/api/doc-content/`, {
       method: 'POST',
       headers: { 
@@ -125,7 +117,6 @@ export default function App() {
     }
   };
 
-  // --- UPLOAD HANDLER ---
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
   if (!e.target.files || e.target.files.length === 0) return;
   if (!user) return;
@@ -142,7 +133,6 @@ export default function App() {
 
   try {
     const token = await auth.currentUser?.getIdToken();
-    // CHANGED: Uses API_URL
     const response = await fetch(`${API_URL}/api/upload/`, {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${token}` },
@@ -159,7 +149,6 @@ export default function App() {
   }
 };
 
-  // --- CHAT HANDLER ---
   const handleSendMessage = async (e?: React.FormEvent) => {
   if (e) e.preventDefault();
   if (!chatInput.trim() || !activeDoc) return;
@@ -170,7 +159,6 @@ export default function App() {
   setIsTyping(true);
 
   try {
-    // CHANGED: Uses API_URL
     const response = await fetch(`${API_URL}/api/chat/`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -200,21 +188,17 @@ export default function App() {
     setLoading(true);
     setAuthError(null);
 
-    // --- NEW: Simpler Form Handling ---
     const formData = new FormData(e.currentTarget);
     const email = formData.get('email') as string;
     const password = formData.get('password') as string;
-    // ----------------------------------
 
     try {
       const cred = await signInWithEmailAndPassword(auth, email, password);
-      // Ensure 'setUser' is passed as a prop or imported from context
       setUser({ 
           uid: cred.user.uid, 
           email: cred.user.email || email, 
           name: cred.user.displayName || 'User' 
       });
-      // setView('library'); // Uncomment if setView is available here
     } catch (err: any) { 
         setAuthError("Invalid credentials."); 
     } finally { 
@@ -227,13 +211,11 @@ export default function App() {
     setLoading(true);
     setAuthError(null);
 
-    // --- NEW: Simpler Form Handling ---
     const formData = new FormData(e.currentTarget);
     const email = formData.get('email') as string;
     const password = formData.get('password') as string;
     const confirmPassword = formData.get('confirmPassword') as string;
     const name = formData.get('name') as string;
-    // ----------------------------------
 
     if (password !== confirmPassword) {
         setAuthError("Passwords do not match");
@@ -244,7 +226,6 @@ export default function App() {
     try {
       const cred = await createUserWithEmailAndPassword(auth, email, password);
       setUser({ uid: cred.user.uid, email: email, name: name || 'User' });
-      // setView('library');
     } catch (err: any) { 
         setAuthError(err.message); 
     } finally { 
@@ -362,7 +343,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-zinc-950 flex font-sans text-zinc-200">
-      {/* Sidebar */}
       <aside className="w-64 bg-zinc-950 border-r border-white/5 hidden md:flex flex-col fixed h-full z-20">
         <div className="p-6">
           <div className="flex items-center gap-3 text-white font-bold text-xl tracking-tight">
@@ -377,7 +357,6 @@ export default function App() {
           <button onClick={() => setView('library')} className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all ${view === 'library' ? 'bg-white/5 text-white' : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/5'}`}>
             <BookOpen size={18} /> Library
           </button>
-          {/* Placeholder for future feature */}
           <button className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-zinc-500 hover:text-zinc-300 hover:bg-white/5 transition-all opacity-50 cursor-not-allowed">
             <Users size={18} /> Team <span className="ml-auto text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-500">SOON</span>
           </button>
@@ -399,14 +378,12 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Main Content */}
       <main className="flex-1 md:ml-64 h-screen overflow-hidden">
         {view === 'library' && renderLibrary()}
         
         {view === 'document' && activeDoc && (
           <div className="flex h-full flex-col lg:flex-row"> 
             
-            {/* Left: Document Reader */}
             <div className="w-full lg:w-[55%] h-1/2 lg:h-full flex flex-col border-b lg:border-b-0 lg:border-r border-white/5 bg-zinc-950 relative">
                 <div className="h-16 flex items-center justify-between px-6 border-b border-white/5 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-10">
                      <div className="flex items-center gap-4 overflow-hidden">
@@ -426,7 +403,6 @@ export default function App() {
                             const isReferenced = chatMessages.some(m => m.referenceId === i);
                             return (
                                 <div key={i} className={`relative transition-all duration-500 ${isReferenced ? 'bg-indigo-500/10 p-4 -mx-4 rounded-lg' : ''}`}>
-                                    {isReferenced && <div className="absolute left-0 top-4 bottom-4 w-1 bg-indigo-500 rounded-full shadow-[0_0_10px_rgba(99,102,241,0.5)]"></div>}
                                     <span className="absolute -left-8 md:-left-12 top-1 text-[10px] font-mono text-zinc-700 select-none opacity-0 hover:opacity-100">{i}</span>
                                     <p className={`text-lg leading-relaxed ${isReferenced ? 'text-indigo-100' : 'text-zinc-300'}`}>
                                         {paragraph}
@@ -438,13 +414,12 @@ export default function App() {
                 </div>
             </div>
 
-            {/* Right: AI Chat */}
             <div className="w-full lg:w-[45%] h-1/2 lg:h-full flex flex-col bg-zinc-900">
               <div className="h-16 px-6 border-b border-white/5 flex items-center justify-between bg-zinc-900">
                   <h3 className="font-bold text-zinc-200 flex items-center gap-2">
                       <Sparkles className="text-indigo-500 w-4 h-4" /> AI Assistant
                   </h3>
-                  <span className="text-xs text-zinc-500 bg-zinc-950 px-2 py-1 rounded-full border border-white/5">GPT-4o Model</span>
+                  <span className="text-xs text-zinc-500 bg-zinc-950 px-2 py-1 rounded-full border border-white/5">IBM Granite</span>
               </div>
               
               <div ref={chatContainerRef} className="flex-1 overflow-y-auto p-6 space-y-6">
