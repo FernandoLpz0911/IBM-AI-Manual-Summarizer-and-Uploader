@@ -21,6 +21,7 @@ from api.watsonx import WatsonxError, ask_watsonx
 PAGES = ['Welcome.', 'Check the valve pressure daily.']
 
 
+@patch.dict('os.environ', {'WATSONX_APIKEY': 'test-key', 'PROJECT_ID': 'test-project'})
 class ApiTests(SimpleTestCase):
     def setUp(self):
         self.db = FakeFirestore()
@@ -112,6 +113,10 @@ class ApiTests(SimpleTestCase):
         self.assertIn('Maintenance schedule', sample['content'][answered['reference_index']])
         self.assertEqual(refused.status_code, 429)
 
+    def test_the_live_model_is_used_when_credentials_are_set(self):
+        self.assertEqual(self.chat().status_code, 200)
+        self.ask.assert_called()
+
     def test_the_right_page_is_sent_for_each_suggested_question(self):
         titles = ['Maintenance schedule', 'Troubleshooting', 'Changing the oil']
         for question, title in zip(SAMPLE['suggestions'], titles, strict=True):
@@ -193,6 +198,39 @@ class ApiTests(SimpleTestCase):
                 response = self.post('/api/doc-content/', {'doc_id': self.mine})
         self.assertEqual(response.status_code, 500)
         self.assertNotIn('10.0.0.5', response.content.decode())
+
+
+@patch.dict('os.environ', {'WATSONX_APIKEY': '', 'PROJECT_ID': ''})
+class OfflineAnswerTests(SimpleTestCase):
+    """With no watsonx credentials, the app answers from the manual itself, so the no-account
+    sample demo still works without an IBM account."""
+
+    def setUp(self):
+        target = patch('api.documents.DB_CLIENT', FakeFirestore())
+        target.start()
+        self.addCleanup(target.stop)
+
+    def test_sample_answers_from_the_manual_without_calling_watsonx(self):
+        sample = self.client.get('/api/sample/').json()
+        question = sample['suggestions'][0]  # about draining the tank
+        with patch('api.views.ask_watsonx') as ask:
+            answered = self.client.post(
+                '/api/sample/chat/', json.dumps({'question': question}), content_type='application/json',
+            ).json()
+            ask.assert_not_called()
+        self.assertIsNotNone(answered['reference_index'])
+        self.assertNotEqual(answered['answer'], NOT_IN_MANUAL)
+        # The answer is a real sentence copied from the page it points to, not a guess.
+        self.assertIn(answered['quote'], sample['content'][answered['reference_index']])
+
+    def test_a_question_the_manual_does_not_cover_is_refused(self):
+        with patch('api.views.ask_watsonx') as ask:
+            answered = self.client.post(
+                '/api/sample/chat/', json.dumps({'question': 'Who won the game last night?'}),
+                content_type='application/json',
+            ).json()
+            ask.assert_not_called()
+        self.assertEqual(answered['answer'], NOT_IN_MANUAL)
 
 
 @patch.dict('os.environ', {'WATSONX_APIKEY': 'test-key', 'PROJECT_ID': 'test-project'})
