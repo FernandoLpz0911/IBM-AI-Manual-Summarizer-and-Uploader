@@ -12,8 +12,8 @@ from django.views.decorators.http import require_GET, require_POST
 from . import documents
 from .auth import firebase_auth_required
 from .pdf import UnreadablePdf, read_pages
-from .search import count_words, find_quote, rank_pages
-from .watsonx import UNAVAILABLE, WatsonxError, ask_watsonx
+from .search import best_sentence, count_words, find_quote, rank_pages
+from .watsonx import UNAVAILABLE, WatsonxError, ask_watsonx, is_live
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +79,13 @@ def answer(question, pages):
     if not pages:
         return not_found
 
-    context = ''.join(f"[{page['page_number']}] {page['text']}\n\n" for page in pages)
-    text, quote = ask_watsonx(context, question)
+    if is_live():
+        context = ''.join(f"[{page['page_number']}] {page['text']}\n\n" for page in pages)
+        text, quote = ask_watsonx(context, question)
+    else:
+        # No watsonx credentials, so answer from the manual on the server: the best-matching
+        # sentence stands in for both the answer and its quote.
+        text = quote = best_sentence(pages, question)
     # The model can make things up, so an answer only counts if the sentence it quotes is really
     # on one of the pages.
     page_number, quote = find_quote(quote, pages)

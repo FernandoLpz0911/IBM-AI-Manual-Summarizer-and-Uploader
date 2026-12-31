@@ -2,6 +2,9 @@ import math
 import re
 from collections import Counter
 
+# A sentence is text up to a full stop, question mark or exclamation mark.
+SENTENCE = re.compile(r'[^.!?]+[.!?]?')
+
 # Words that say nothing about which page has the answer.
 COMMON_WORDS = set(
     'a about am an and any are as at be been but by can could did do does for from get had has have '
@@ -60,3 +63,26 @@ def find_quote(quote, pages):
         if found:
             return page['page_number'], found[0]
     return None, None
+
+
+def best_sentence(pages, question):
+    """The sentence on these pages that shares the most words with the question.
+
+    Used when the live model is not connected: the answer and the quote are the same sentence,
+    taken straight from the manual, so it is never a guess. Returns None when no sentence shares
+    at least one meaningful word with the question, or none is long enough to quote.
+    """
+    wanted = set(count_words(question))
+    if not wanted:
+        return None
+    best, best_score = None, 0
+    for page in pages:
+        for raw in SENTENCE.findall(page['text']):
+            sentence = raw.strip()
+            # find_quote needs at least three words to match a sentence back to the page.
+            if len(re.findall(r'[^\W_]+', sentence)) < 3:
+                continue
+            score = sum(1 for word in words(sentence) if word in wanted)
+            if score > best_score:
+                best, best_score = sentence, score
+    return best

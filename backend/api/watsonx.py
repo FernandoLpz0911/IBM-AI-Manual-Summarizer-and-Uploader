@@ -25,6 +25,13 @@ class WatsonxError(Exception):
     """watsonx could not be reached or refused the request."""
 
 
+def is_live():
+    """True when watsonx credentials are set, so the live model can be called. When they are
+    not, the app answers from the manual on the server instead (see api.search.best_sentence),
+    so the sample demo still works without an IBM account."""
+    return bool(os.getenv('WATSONX_APIKEY') and os.getenv('PROJECT_ID'))
+
+
 def get_token():
     if time.time() < _token['expires'] - 60:
         return _token['value']
